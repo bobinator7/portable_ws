@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# The folder-level push must give the same result as a full comparison for every kind of change.
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+./vm reset A; ./vm disk ssd 1G; deploy A
+u A 'mkdir -p workspace/{a/b/c,e/f,old/x/y}; cd workspace; for i in $(seq 20); do echo $i > a/b/c/$i; echo $i > e/f/$i; echo $i > old/x/y/$i; done; printf "# c\nnode_modules/\n*.log\n" > .wsignore'
+init_install A bot; sleep 5
+# what a full comparison would still change on the SSD, right after the fast push (read-only look at the live mapper)
+left() { r A 'M=$(ls /dev/mapper/portable_ws_*); mkdir -p /mnt/l; until mount -o ro,noload $M /mnt/l 2>/dev/null; do sleep 0.2; done; printf "_ws-state\n.ws-authority\nlost+found\n" > /tmp/x; grep -v "^#" /home/dev/workspace/.wsignore >> /tmp/x; rsync -rlptHni --modify-window=-1 --delete --exclude-from=/tmp/x /home/dev/workspace/ /mnt/l/; umount /mnt/l'; }
+try() { local n=$1; shift; u A "cd workspace; $*"; sleep 2.2; local d; d=$(left); ok "fast push: $n" "[[ -z '$d' ]]"; [[ -z $d ]] || echo "$d"; sleep 9; }
+try "edit" 'echo new > a/b/c/1'
+try "create and delete" 'echo n > a/b/c/n; rm e/f/3'
+try "save by rename" 'echo t > a/.t; mv a/.t a/b/c/2'
+try "chmod" 'chmod 600 e/f/4'
+try "nested mkdir with contents" 'mkdir -p n1/n2/n3; echo d > n1/n2/n3/deep'
+try "move a tree" 'mv old moved'
+try "replace a tree" 'rm -r e; mv moved e'
+try "remove a tree" 'rm -r n1'
+try "symlink replaces a folder" 'rm -r a/b; ln -s ../e a/b'
+try "odd names" 'mkdir "#x" "sp  ace" "q\"\$(id)]"; echo 1 > "#x/1"; echo 1 > "sp  ace/ 1"; echo 1 > "q\"\$(id)]/1"'
+try "folder created and gone" 'mkdir tmpd; echo 1 > tmpd/1; rm -r tmpd; echo k > keep'
+try "ignored content stays out" 'mkdir -p node_modules/p sub/node_modules; echo 1 > node_modules/p/1; echo 1 > sub/node_modules/1; echo 1 > sub/a.log; echo 1 > sub/ok'
+try "git" 'command -v git >/dev/null && { git init -q g; cd g; git config user.email a@b; git config user.name a; echo 1 > f; git add f; git commit -qm 1; git gc -q; } || mkdir -p g/.git/objects/aa'
+try "folder replaced by a link to a folder with the same name inside" 'mkdir -p r1/c r2/c; echo 1 > r1/c/f; echo 2 > r2/c/f; sleep 3; echo 3 > r1/c/f; rm -r r1; ln -s r2 r1; echo 4 > r1/c/f'
+r A 'mkdir -p /srv/out/c; echo secret > /srv/out/c/s; chown -R dev /srv/out'
+try "link out of the workspace" 'ln -s /srv/out lnk; sleep 0.1; echo x > lnk/c/x'
+ok "outside files are not on the SSD" '[[ -z $(r A "M=\$(ls /dev/mapper/portable_ws_*); until mount -o ro,noload \$M /mnt/l 2>/dev/null; do sleep 0.2; done; ls /mnt/l/lnk/ 2>/dev/null | grep -v c; test -L /mnt/l/lnk || echo notalink; umount /mnt/l") ]]'
+try "3000 new folders" 'mkdir big; cd big; for i in $(seq 3000); do mkdir d$i; echo $i > d$i/f; done; sleep 12'
+u A 'cd workspace; mkdir -p late/x; echo 1 > late/x/1'; sleep 8; u A 'cd workspace; echo late/ >> .wsignore'; sleep 12; u A 'echo 2 > workspace/late/x/2'; sleep 9
+ok "a folder ignored while connected is no longer copied" '[[ $(r A "M=\$(ls /dev/mapper/portable_ws_*); until mount -o ro,noload \$M /mnt/l 2>/dev/null; do sleep 0.2; done; ls /mnt/l/late/x; umount /mnt/l") == 1 ]]'
+echo "--- efficiency"
+t0=$(r A 'dumpe2fs -h /dev/mapper/portable_ws_* 2>/dev/null | grep "Mount count"'); sleep 65; t1=$(r A 'dumpe2fs -h /dev/mapper/portable_ws_* 2>/dev/null | grep "Mount count"')
+ok "an idle minute does not touch the SSD" '[[ "$t0" == "$t1" ]]'
+u A 'sudo pws eject' >/dev/null; ./vm unplug A; sleep 1; ./vm plug A bot ssd; sleep 8; t2=$(r A 'dumpe2fs -h /dev/mapper/portable_ws_* 2>/dev/null | grep "Mount count"')
+ok "reconnecting without changes does not write to the SSD" '[[ "$t1" == "$t2" || ${t2##* } -le $((${t1##* }+1)) ]]'; echo "$t1 / $t2"
+./vm reset B; deploy B; key_to B; u A 'sudo pws eject' >/dev/null; ./vm unplug A; ./vm plug B bot ssd; sleep 3; u B 'sudo pws install' >/dev/null; sleep 8; ./vm unplug B; u A 'echo offline > workspace/off.txt'; ./vm plug A bot ssd; sleep 8; synced A
+ok "a visit to B without edits causes no conflict on A" '[[ $(u A "cat workspace/off.txt; ls -d .workspace.conflict 2>/dev/null") == offline ]]'
+echo "--- latency"
+for i in 1 2 3; do ./vm sh A 'M=$(ls /dev/mapper/portable_ws_*); s=$(date +%s%N); a=$(dumpe2fs -h $M 2>/dev/null|grep "Mount count"); echo '$i' > /home/dev/workspace/lat; while [ "$(dumpe2fs -h $M 2>/dev/null|grep "Mount count")" = "$a" ] || grep -q /dev/mapper/portable_ws /proc/*/mountinfo 2>/dev/null; do :; done; echo "save to unmounted: $(( ($(date +%s%N)-s)/1000000 )) ms"'; sleep 8; done
+logs A | tail -8; summary

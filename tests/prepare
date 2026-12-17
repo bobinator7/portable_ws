@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Build ready.qcow2 (one-off, about 5 min): Ubuntu 24.04 minimal + the given kernel + tools + users.
+# Run "vm up" first. Downloads the base image (245 MB), deleted at the end.
+set -euo pipefail
+H="$(dirname "$(readlink -f "$0")")"; export SIM_DIR="${SIM_DIR:-$HOME/.cache/portable-ws-sim}"; cd "$SIM_DIR"
+[[ -f base.img ]] || curl -fsSo base.img https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img
+KVER="${KVER:-$(uname -r)}"; box() { docker exec -i pws-simbox "$@"; }
+[[ -f key ]] || ssh-keygen -q -t ed25519 -N '' -C sim -f key
+"$H/vm" kill A; mkdir -p seed; printf 'instance-id: sim\nlocal-hostname: sim\n' > seed/meta-data
+cat > seed/user-data <<C
+#cloud-config
+disable_root: false
+users:
+  - name: root
+    ssh_authorized_keys: ["$(cat key.pub)"]
+  - {name: dev, uid: 1001, shell: /bin/bash, sudo: "ALL=(ALL) NOPASSWD:ALL", ssh_authorized_keys: ["$(cat key.pub)"]}
+  - {name: nosudo, uid: 1002, shell: /bin/bash, ssh_authorized_keys: ["$(cat key.pub)"]}
+C
+box xorriso -as mkisofs -quiet -V cidata -J -r -o /w/seed.iso /w/seed
+box qemu-img create -q -f qcow2 -b base.img -F qcow2 /w/A.qcow2 8G
+EXTRA="-drive file=/w/seed.iso,if=virtio,format=raw,readonly=on" "$H/vm" start A
+"$H/vm" sh A "cloud-init status --wait; set -ex; export DEBIAN_FRONTEND=noninteractive; sed -i 's#http://[a-z.]*ubuntu.com#${MIRROR:-http://archive.ubuntu.com}#' /etc/apt/sources.list.d/ubuntu.sources; apt-get update -q
+  apt-get install -qy --no-install-recommends linux-image-$KVER linux-modules-$KVER linux-tools-$KVER initramfs-tools
+  apt-get install -qy --no-install-recommends cryptsetup cryptsetup-bin rsync inotify-tools e2fsprogs docker.io docker-buildx \
+    shellcheck strace usbutils blktrace lsof psmisc kmod less
+  systemctl start docker; docker pull -q alpine:latest; usermod -aG docker nosudo
+  touch /etc/cloud/cloud-init.disabled; systemctl disable apt-daily.timer apt-daily-upgrade.timer unattended-upgrades || true
+  apt-get purge -qy 'linux-*-virtual' || true; apt-get autoremove -qy; apt-get clean; update-grub; fstrim -av"
+"$H/vm" stop A
+box qemu-img convert -c -O qcow2 /w/A.qcow2 /w/ready.qcow2
+box rm -rf /w/A.qcow2 /w/base.img /w/seed /w/seed.iso

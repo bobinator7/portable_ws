@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# v2 extras: uas device, path with spaces, cache flush after the last write, declined init, wrong key, big tree timing,
+# empty-file check with and without nodelalloc, random unplug soak.
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+./vm reset A; ./vm disk ssd 1G; deploy A
+u A 'mkdir -p "my files/ws"; chmod 700 "my files/ws"; echo seed > "my files/ws/seed.txt"'
+echo "--- declined init changes nothing"
+./vm plug A uas ssd; sleep 4; echo n | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' >/dev/null 2>&1
+ok "no key or config after answering N" '[[ -z $(r A "ls /etc/portable-ws.key /etc/default/portable-ws 2>/dev/null") ]]'
+echo "--- uas drive, path with spaces, private workspace"
+printf 'y\npw-recovery\npw-recovery\n' | AS=dev ./vm sh A 'sudo LOCAL_DIR="/home/dev/my files/ws" pws init-ssd /dev/sda' >/dev/null 2>&1
+u A 'sudo pws install'; UUID=$(r A "sed -n 's/^LUKS_UUID=\"\(.*\)\"/\1/p' /etc/default/portable-ws"); sleep 6
+W='my files/ws'; u A 'sudo pws status'
+ok "healthy uas bridge keeps its fast driver" '[[ $(u A "sudo pws status") == *"driver uas"* ]]'
+u A "echo x > \"$W/x.txt\""; synced A
+ok "0700 workspace stays 0700" '[[ $(u A "stat -c %a \"$W\"") == 700 ]]'
+echo "--- flush"
+sleep 2; ./vm trace A on; u A "echo flush > \"$W/flush.txt\""; synced A; sleep 2; ./vm trace A show
+last=$(python3 -I - "$SIM_DIR/A.trace" <<'P'
+import re,sys
+c=[int(m) for m in re.findall(r"scsi_req_parsed .*?command (\d+)",open(sys.argv[1]).read())]
+w=max(i for i,x in enumerate(c) if x in (0x2a,0x8a)); print("flushed" if 0x35 in c[w:] else "NOT flushed")
+P
+); ok "cache flush follows the last write" '[[ $last == flushed ]]'; ./vm trace A off
+echo "--- status and eject without sudo, second eject after new edits"
+u A 'pws eject' | tail -1; u A 'sudo pws eject' >/dev/null; u A "echo second > \"$W/second.txt\""; u A 'sudo pws eject'; ok "second eject syncs again" '[[ $(ssd A "cat second.txt") == *second* ]]'
+echo "--- 20000 files"
+r A 'systemctl stop portable-ws'; u A "mkdir \"$W/t\"; cd \"$W/t\"; for d in \$(seq 200); do mkdir d\$d; for f in \$(seq 100); do echo \$d\$f > d\$d/\$f; done; done"
+r A 'systemctl start portable-ws'; s=$SECONDS; sleep 3; synced A 120; echo "first push of 20000 files: $((SECONDS-s)) s"
+sleep 5; s=$(date +%s%N); u A "echo e > \"$W/t/e\""; sleep 0.3; synced A 60; echo "single edit in a 20000-file tree, save to synced: $(( ($(date +%s%N)-s)/1000000 )) ms (includes polling)"
+echo "--- wrong key"
+r A 'systemctl stop portable-ws; mv /etc/portable-ws.key /root/k; head -c 4096 /dev/urandom > /etc/portable-ws.key'; out=$(u A 'sudo pws install'); echo "$out"; ok "wrong key is named as the problem" '[[ $out == *"opens with"* && $out != *Installed* ]]'; r A 'mv /root/k /etc/portable-ws.key; systemctl start portable-ws'; sleep 5; synced A
+echo "--- soak: 15 unplugs at random moments under constant editing"
+u A "cd \"$W\"; mkdir soak; (i=0; while [ \$i -lt 2000 ]; do i=\$((i+1)); echo line\$i > soak/f\$((i%50)); echo \$i > soak/last; sleep 0.1; done) >/dev/null 2>&1 &"
+for i in $(seq 15); do sleep "$((RANDOM%5+2)).$((RANDOM%10))"; ./vm unplug A; sleep $((RANDOM%3+1)); ./vm plug A uas ssd; done
+until [[ $(u A "cat \"$W/soak/last\"") == 2000 ]]; do sleep 2; done; sleep 10; synced A 90; u A 'sudo pws eject'
+m=$(u A "cd \"$W/soak\" && cat \$(ls | sort) | md5sum"); s=$(ssd A 'cd soak && cat $(ls | sort) | md5sum' | grep -v Warn)
+ok "mirror and SSD are identical afterwards" '[[ $m == "$s" ]]'; ok "nothing was reverted: last counter is 2000" '[[ $(u A "cat \"$W/soak/last\"") == 2000 ]]'
+ok "no false conflict in 15 replugs" '[[ -z $(u A "ls -d \"my files/.ws.conflict\" 2>/dev/null") ]]'
+logs A | grep -v Warning | tail -15; summary

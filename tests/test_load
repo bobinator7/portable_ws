@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Workloads: datasets, training, EDA and simulation runs, builds. SSD writes are measured on the block device.
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+./vm reset A; ./vm disk ssd 3G; deploy A
+u A 'mkdir -p workspace; cd workspace; echo s > seed; printf "/data/raw/\nsim/*.vcd\nnode_modules/\nrun_?/tmp/\n" > .wsignore'; init_install A uas; sleep 5
+W=/home/dev/workspace
+full() { r A "M=\$(ls /dev/mapper/portable_ws_*); mkdir -p /mnt/l; until mount -o ro,noload \$M /mnt/l 2>/dev/null; do sleep 0.3; done; rsync -rlptHni --modify-window=-1 --delete --exclude=/_ws-state --exclude=/.ws-authority --exclude=/lost+found --exclude-from=$W/.wsignore $W/ /mnt/l/ | head -5; umount /mnt/l"; }
+same() { local d; d=$(full); ok "$1: SSD equals mirror" "[[ -z \$(cat <<'X'
+$d
+X
+) ]]"; }
+written() { r A 'awk "{print int(\$7/2048)}" /sys/block/sd?/stat'; }
+# seconds until FILE on the SSD has the mirror's content; polls the raw superblock and looks read-only
+arrive() { ./vm sh A "s=\$(date +%s%N); M=\$(ls /dev/mapper/portable_ws_*); until debugfs -D -c -R 'cat /$1' \$M 2>/dev/null | cmp -s - $W/$1; do sleep 0.02; [ \$(( (\$(date +%s%N)-s)/1000000000 )) -lt ${2:-90} ] || break; done; echo \$(( (\$(date +%s%N)-s)/1000000 ))"; }
+
+echo "--- dataset: 100000 files in one folder"
+u A 'mkdir -p workspace/ds && cd workspace/ds && seq 100000 | split -l 1 -a 5 - s_'; s=$SECONDS; synced A 400; echo "all files on the SSD after $((SECONDS-s)) s"; same "dataset"
+for i in 1 2 3; do u A "echo label$i > workspace/ds/s_aabcd"; echo "edit one of 100000 files: $(arrive ds/s_aabcd) ms"; done
+u A 'rm workspace/ds/s_aab*'; sleep 3; same "delete 676 of them"
+u A 'mv workspace/ds workspace/ds2'; sleep 12; synced A 100; same "rename the folder"
+
+echo "--- event flood: unpack, move and delete while running"
+u A 'cd workspace; for r in 1 2 3; do mkdir -p env$r; for d in $(seq 150); do mkdir -p env$r/p$d/q; seq 60 | split -l 1 -a 3 - env$r/p$d/q/f; done; mv env$r done$r; rm -rf done$r/p1*; done'
+synced A 200; same "flood of 27000 files"
+
+echo "--- simulation: waveform grows 5 MB/s for 80 s with the file held open, log lines, edits"
+w0=$(written); u A 'mkdir -p workspace/sim workspace/wav; cd workspace; (for i in $(seq 80); do head -c 5M /dev/urandom; sleep 1; done > wav/wave.fsdb) >/dev/null 2>&1 & (for i in $(seq 80); do echo "ns $i"; sleep 1; done > wav/run.log) >/dev/null 2>&1 &'
+sleep 40; u A 'echo "module m; endmodule" > workspace/wav/m.sv'; echo "edit during the run: $(arrive wav/m.sv) ms"; sleep 50; w1=$(written)
+echo "SSD writes during the run: $((w1-w0)) MB for a 400 MB waveform"; ok "a growing file is not copied again and again" "(( $((w1-w0)) < 900 ))"
+u A 'sudo pws eject'; ok "eject includes the waveform" '[[ $(ssd A "stat -c %s wav/wave.fsdb") == *419430400* ]]'; ok "and the log" '[[ $(ssd A "tail -1 wav/run.log") == *"ns 80"* ]]'
+./vm unplug A; sleep 2; ./vm plug A uas ssd; sleep 8; synced A
+
+echo "--- training: checkpoints replaced every few seconds"
+w0=$(written); u A 'cd workspace; mkdir -p ck; for i in $(seq 8); do head -c 200M /dev/urandom > ck/tmp.pt; mv ck/tmp.pt ck/last.pt; echo "{\"step\": $i}" >> ck/metrics.jsonl; sleep 4; done'; w1=$(written); synced A 120; w2=$(written)
+echo "SSD writes: $((w1-w0)) MB during, $((w2-w1)) MB after, 1600 MB produced"; same "checkpoints"
+echo "--- appending through open and close, 20/s"; w0=$(written); u A 'cd workspace; for i in $(seq 600); do echo "line $i" >> ck/app.log; sleep 0.05; done'; synced A 60; echo "SSD writes: $(($(written)-w0)) MB"; same "append log"
+
+echo "--- ignore patterns with folders"
+u A 'cd workspace; mkdir -p data/raw x/data/raw sim/deep run_1/tmp run_12/tmp; echo 1 > data/raw/a; echo 1 > x/data/raw/a; echo 1 > sim/w.vcd; echo 1 > sim/deep/w.vcd; echo 1 > run_1/tmp/a; echo 1 > run_12/tmp/a'; sleep 14; synced A
+got=$(r A 'M=$(ls /dev/mapper/portable_ws_*); until mount -o ro,noload $M /mnt/l 2>/dev/null; do sleep 0.3; done; cd /mnt/l; ls data/raw/a x/data/raw/a sim/w.vcd sim/deep/w.vcd run_1/tmp/a run_12/tmp/a 2>/dev/null | paste -sd" "; cd /; umount /mnt/l'); echo "$got"
+ok "ignored exactly as rsync does" '[[ $got == "run_12/tmp/a sim/deep/w.vcd x/data/raw/a" ]]'; same "patterns"
+
+echo "--- unplug during a large copy, then resume"
+u A 'cd workspace; mkdir big; for i in $(seq 12); do head -c 50M /dev/urandom > big/$i; done'; sleep 3; ./vm unplug A; sleep 2; w0=0; ./vm plug A uas ssd; sleep 5; synced A 200; same "after the interruption"
+echo "--- idle cost"; t0=$(r A 'cat /proc/$(systemctl show -p MainPID --value portable-ws)/stat | cut -d" " -f14-17'); sleep 60; t1=$(r A 'cat /proc/$(systemctl show -p MainPID --value portable-ws)/stat | cut -d" " -f14-17'); echo "cpu ticks (1/100 s) before and after one idle minute, with ~110000 files: $t0 / $t1"
+logs A | grep -v Warning | tail -20; summary

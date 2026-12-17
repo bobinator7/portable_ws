@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# v2 on two systemd hosts sharing one SSD: normal use, surprise unplug, conflicts, power loss, reboot.
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+./vm reset A; ./vm reset B; ./vm disk ssd 1G; deploy A; deploy B
+u A 'mkdir -p workspace/proj; echo seed > workspace/proj/seed.txt; printf "node_modules/\n" > workspace/.wsignore'
+init_install A; key_to B; sleep 5
+
+echo "--- normal use"
+u A 'cd workspace; mkdir -p build node_modules/x; echo b > build/b.txt; echo n > node_modules/x/n; ln -s proj/seed.txt link; echo run > run.sh; chmod 750 run.sh'
+synced A; sleep 1; u A 'chmod 700 workspace/run.sh; echo last > workspace/last.txt'
+out=$(u A 'sudo pws eject'); echo "$out"
+ok "eject reports success" '[[ $out == *"Safe to unplug"* ]]'
+s=$(ssd A 'cat last.txt build/b.txt; stat -c %a run.sh; readlink link; ls -A')
+echo "$s"
+ok "edit made right before eject is on the SSD" '[[ $s == *last* ]]'
+ok "build/ is synced (v1 never triggered on it)" '[[ $s == b$'"'\n'"'* || $s == *$'"'\nb\n'"'* ]]'
+ok "chmod-only change is synced" '[[ $s == *700* ]]'
+ok "ignored dir, state dir and lost+found stay local to each side" '[[ $s != *node_modules* && $s != *_ws-state* ]] && [[ -z $(u A "ls -d workspace/lost+found 2>/dev/null") ]]'
+sleep 3; ok "ejected SSD stays closed while plugged in" '[[ -z $(r A "ls /dev/mapper | grep portable") ]]'
+./vm unplug A; sleep 2
+
+echo "--- B pulls, works, hands over"
+./vm plug B bot ssd; sleep 3; u B 'sudo pws install'; sleep 6; synced B
+ok "B has A's files, owned by its user" '[[ $(u B "cat workspace/last.txt; stat -c %U workspace/last.txt workspace/proj") == $'"'last\ndev\ndev'"' ]]'
+u B 'echo fromB > workspace/proj/seed.txt; rm workspace/last.txt'; ok "B pushes" 'synced B'
+u B 'sudo pws eject' ; ./vm unplug B; sleep 1
+
+echo "--- A edited the same file offline: SSD wins, A's version is buffered"
+u A 'echo offlineA > workspace/proj/seed.txt; echo newA > workspace/newA.txt'
+./vm plug A bot ssd; sleep 6; synced A
+ok "SSD version wins" '[[ $(u A "cat workspace/proj/seed.txt") == fromB ]]'
+ok "deletion made on B arrives" '[[ -z $(u A "ls workspace/last.txt 2>/dev/null") ]]'
+ok "both offline edits are in the buffer" '[[ $(u A "cat .workspace.conflict/2*/proj/seed.txt .workspace.conflict/2*/newA.txt") == $'"'offlineA\nnewA'"' ]]'
+l=$(u A 'cat .workspace.conflict/OFFLINE_EDITS.txt'); echo "$l"
+ok "edit list names them and not the routine updates" '[[ $l == *proj/seed.txt* && $l == *newA.txt* && $l != *run.sh* ]]'
+
+echo "--- surprise unplug right after a save"
+u A 'echo urgent > workspace/urgent.txt'; ./vm unplug A; sleep 3
+ok "mapper is gone after unplug" '[[ -z $(r A "ls /dev/mapper | grep portable") ]]'
+./vm plug A bot ssd; sleep 5; synced A
+ok "edit survives on A" '[[ $(u A "cat workspace/urgent.txt") == urgent ]]'
+ok "replug on the same machine keeps the buffer" '[[ -n $(u A "cat .workspace.conflict/2*/newA.txt") ]]'
+u A 'sudo pws eject'; ok "and reached the SSD" '[[ $(ssd A "cat urgent.txt") == *urgent* ]]'
+./vm unplug A; sleep 1
+
+echo "--- offline edit, nobody else touched the SSD: no conflict"
+u A 'echo train > workspace/train.txt; rm workspace/proj/seed.txt'; ./vm plug A bot ssd; sleep 6; synced A
+u A 'sudo pws eject'; s=$(ssd A 'cat train.txt; ls proj')
+ok "offline edit and deletion are pushed, not reverted" '[[ $s == *train* && $s != *seed* ]]'
+./vm unplug A; sleep 1
+
+echo "--- offline rm -rf ~/workspace/*"
+u A 'rm -rf workspace/*'; ./vm plug A bot ssd; sleep 6; synced A
+ok "wiped mirror is restored, SSD is not wiped" '[[ $(u A "cat workspace/train.txt") == train ]]'
+
+echo "--- someone else wrote while our session stayed open (swap during suspend)"
+r A 'M=$(ls /dev/mapper/portable_ws_*); mkdir -p /mnt/f; mount $M /mnt/f; echo foreign > /mnt/f/foreign.txt; umount /mnt/f'
+u A 'echo trigger > workspace/trigger.txt'; sleep 8
+ok "foreign file is pulled, not deleted" '[[ $(u A "cat workspace/foreign.txt") == foreign ]]'
+
+echo "--- systemctl stop pushes first"
+u A 'echo atstop > workspace/atstop.txt; sudo systemctl stop portable-ws'
+ok "stop leaves nothing open" '[[ -z $(r A "ls /dev/mapper | grep portable") ]]'
+ok "stop pushed the last edit" '[[ $(ssd A "cat atstop.txt") == *atstop* ]]'
+
+echo "--- stop signal at random moments of a push"
+hits=0; for i in 0.3 0.5 0.6 0.7 0.8 0.9 1.0 1.2; do r A 'systemctl start portable-ws'; sleep 4; u A "echo $i > workspace/race.txt; sleep $i; sudo systemctl stop portable-ws"; [[ $(ssd A 'cat race.txt') == *$i* ]] && hits=$((hits+1)); done
+ok "8 of 8 stops pushed the last edit" '(( hits == 8 ))'; ok "and none was mistaken for a foreign change" '[[ $(logs A | tail -60 | grep -c Pulling) == 0 ]]'
+echo "--- reboot with the SSD attached"
+r A 'systemctl start portable-ws'; sleep 4; u A 'echo beforeboot > workspace/bb.txt'; ./vm stop A; ./vm start A; ./vm plug A bot ssd; sleep 8; synced A
+ok "edit made just before shutdown is recognized as ours (no pull)" '[[ $(r A "journalctl -b -u portable-ws -o cat") != *Pulling* ]]'
+ok "daemon starts at boot and syncs" '[[ $(u A "sudo pws status") == *active* ]] && [[ $(u A "cat workspace/bb.txt") == beforeboot ]]'
+
+echo "--- local power loss seconds after a push"
+u A 'for i in $(seq 200); do echo data$i > workspace/pl$i.txt; done'; synced A; ./vm kill A; ./vm start A
+echo "after power loss: $(u A 'cat workspace/_ws-state/token; find workspace -name "pl*" -size 0 | wc -l; ls workspace/pl* 2>/dev/null | wc -l')"
+./vm plug A bot ssd; sleep 8; synced A; u A 'sudo pws eject'
+s=$(ssd A 'find . -name "pl*" -size +0 | wc -l'); echo "on SSD: $s"
+ok "SSD still has all 200 files with content" '[[ $s == *200* ]]'
+ok "and so has the mirror" '[[ $(u A "find workspace -name \"pl*\" -size +0 | wc -l") == 200 ]]'
+logs A | tail -40; summary

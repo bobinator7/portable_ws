@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Regression tests for the first review.
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+./vm reset A; ./vm disk ssd 1G; deploy A
+probe() { r A "M=\$(ls /dev/mapper/portable_ws_*); mkdir -p /mnt/l; until mount -o ro,noload \$M /mnt/l 2>/dev/null; do sleep 0.2; done; cd /mnt/l; $1; cd /; umount /mnt/l"; }
+echo "--- init with an ignore list, edit before install"
+u A 'mkdir -p workspace; cd workspace; echo one > f; echo "*.tmp" > .wsignore'
+./vm plug A bot ssd; sleep 3; printf 'y\npw-recovery\npw-recovery\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' >/dev/null 2>&1; sleep 1; u A 'echo two > workspace/f; sudo pws install' | tail -1; UUID=$(r A "sed -n 's/^LUKS_UUID=\"\(.*\)\"/\1/p' /etc/default/portable-ws"); sleep 8; synced A
+ok "the edit made between init and install stays in place" '[[ $(u A "cat workspace/f") == two && -z $(u A "ls -d .workspace.conflict 2>/dev/null") ]]'
+echo "--- ignore list: **/, CRLF, comments with spaces, re-included files"
+u A 'cd workspace; printf "**/out/\r\n  # comment\r\n*.log\r\n" > .wsignore'; sleep 14; u A 'cd workspace; mkdir -p out p/out; echo 1 > out/a; echo 1 > p/out/a; echo 1 > b.log; echo 1 > c'; sleep 12
+got=$(probe 'find . -type f | grep -v ws- | sort | paste -sd" "'); echo "$got"; ok "**/out/ also ignores the top folder" '[[ $got == *./c* && $got != *out* && $got != *.log* ]]'
+u A 'cd workspace; printf "+ keep.log\n*.log\n" > .wsignore'; sleep 14; synced A; u A 'cd workspace; echo first > keep.log'; sleep 12; synced A; u A 'echo important > workspace/keep.log'; sleep 1; u A 'sudo pws eject' >/dev/null
+ok "a re-included file is on the SSD after eject" '[[ $(ssd A "cat keep.log") == *important* ]]'
+u A 'cd workspace; rm .wsignore b.log'; ./vm unplug A; sleep 1; ./vm plug A bot ssd; sleep 12; synced A
+u A 'cd workspace; printf "**/gen/\n" > .wsignore'; sleep 14; u A 'cd workspace; mkdir -p gen p/gen; echo 1 > gen/a; echo 1 > p/gen/a; echo 1 > c2'; sleep 12
+got=$(probe 'find . -type f | grep -v ws- | sort | paste -sd" "'); echo "$got"; ok "the same with a plain list" '[[ $got == *./c2* && $got != *gen* ]]'; u A 'rm workspace/.wsignore'; sleep 14; synced A
+echo "--- edits in the same clock tick as a sync"
+u A 'cd workspace; mkdir -p t; for i in $(seq 1500); do echo $i > t/hot; sleep 0.02; done'; sleep 12; synced A; ok "the last of 1500 quick edits is there" '[[ $(probe "cat t/hot") == 1500 ]]'
+echo "--- planted symlink"
+r A 'mkdir -p /srv/victim; chmod 755 /srv/victim; systemctl stop portable-ws'; u A 'ln -s /srv/victim .workspace.conflict.new; rm workspace/_ws-state/token'; r A 'systemctl start portable-ws'; sleep 8
+ok "root does not follow it" '[[ $(r A "stat -c %a%U /srv/victim") == 755root ]]'; u A 'rm .workspace.conflict.new'; r A 'systemctl restart portable-ws'; sleep 8; synced A
+echo "--- daemon killed, then uninstalled"
+r A 'systemctl kill -s KILL portable-ws; systemctl stop portable-ws'; u A 'sudo pws uninstall' >/dev/null; ok "no open SSD is left" '[[ -z $(r A "ls /dev/mapper | grep portable") ]]'
+echo "--- KEY_FILE"
+deploy A; r A 'head -c 4096 /dev/urandom > /root/other; cp /etc/portable-ws.key /root/good'; out=$(r A 'SUDO_USER=dev KEY_FILE=/root/other pws install'); echo "$out"; ok "a different KEY_FILE is not silently ignored, and the old key survives" '[[ $out != *Installed* && -z $(r A "cmp /root/good /etc/portable-ws.key") ]]'
+echo "--- cleanup in Docker mode with read-only folders"
+r A 'SUDO_USER=dev pws cleanup --keep-workspace' >/dev/null 2>&1; export U=nosudo
+r A 'cat /root/good' | AS=nosudo ./vm sh A 'mkdir -p ~/.config/portable-ws && cat > ~/.config/portable-ws/portable-ws.key'; AS=nosudo ./vm put A "$V2" /tmp/pws2 2>/dev/null || true
+for i in 1 2 3; do out=$(u A 'pws install'); [[ $out == *Installed* ]] && break; sleep 20; done; echo "$out" | tail -1; sleep 8
+u A 'mkdir -p workspace/cache/x; echo 1 > workspace/cache/x/y; chmod 555 workspace/cache/x'; sleep 12; synced A; u A 'pws cleanup --purge-workspace'
+ok "workspace, key and container are gone" '[[ -z $(u A "ls -d workspace .config/portable-ws; docker ps -aq") || $(u A "ls -d workspace .config/portable-ws 2>/dev/null; docker ps -aq") == "" ]]'
+summary

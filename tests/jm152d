@@ -1,0 +1,34 @@
+#!/bin/bash
+# Runs INSIDE a guest as root. Emulates a JMicron-like bridge (152d:0583, BOT alt 0 + UAS alt 1) with
+# usbip-vudc (virtual device controller) + configfs f_tcm + usbip over localhost. Backing file: /srv/jm.raw
+#   jm152d up [VID PID] | plug | unplug | down
+set -euo pipefail
+export PATH="$PATH:/usr/lib/linux-tools/$(uname -r)"
+G=/sys/kernel/config/usb_gadget/jm T=/sys/kernel/config/target WWN=naa.6001405jm0000001
+case "${1:?}" in
+  up)
+    vid="${2:-152d}" pid="${3:-0583}"
+    modprobe -a usbip-vudc vhci-hcd usbip-core target_core_mod target_core_file usb_f_tcm libcomposite
+    mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+    [[ -f /srv/jm.raw ]] || truncate -s 300M /srv/jm.raw
+    mkdir -p $T/core/fileio_0/jm
+    echo "fd_dev_name=/srv/jm.raw,fd_dev_size=$(stat -c %s /srv/jm.raw)" > $T/core/fileio_0/jm/control
+    echo 1 > $T/core/fileio_0/jm/enable
+    mkdir -p $G; echo "0x$vid" > $G/idVendor; echo "0x$pid" > $G/idProduct; echo 0x0200 > $G/bcdUSB
+    mkdir -p $G/strings/0x409 $G/configs/c.1 $G/functions/tcm.0
+    echo SIM > $G/strings/0x409/manufacturer; echo "Fake JMicron" > $G/strings/0x409/product; echo 0123456789 > $G/strings/0x409/serialnumber
+    mkdir -p $T/usb_gadget/$WWN/tpgt_1/lun/lun_0
+    echo $WWN > $T/usb_gadget/$WWN/tpgt_1/nexus
+    ln -s $T/core/fileio_0/jm $T/usb_gadget/$WWN/tpgt_1/lun/lun_0/virtual_scsi_port
+    echo 1 > $T/usb_gadget/$WWN/tpgt_1/enable
+    ln -s $G/functions/tcm.0 $G/configs/c.1/
+    echo usbip-vudc.0 > $G/UDC
+    pgrep -x usbipd >/dev/null || usbipd -D --device ;;
+  plug)   usbip attach -r 127.0.0.1 -d usbip-vudc.0 ;;
+  unplug) usbip port | sed -n 's/^Port \([0-9]*\):.*/\1/p' | xargs -r -n1 usbip detach -p ;;
+  down)   "$0" unplug || true; pkill usbipd || true; echo > $G/UDC || true
+          rm $G/configs/c.1/tcm.0; echo 0 > $T/usb_gadget/$WWN/tpgt_1/enable || true
+          rm $T/usb_gadget/$WWN/tpgt_1/lun/lun_0/virtual_scsi_port
+          rmdir $T/usb_gadget/$WWN/tpgt_1/lun/lun_0 $T/usb_gadget/$WWN/tpgt_1 $T/usb_gadget/$WWN \
+                $G/functions/tcm.0 $G/configs/c.1 $G/strings/0x409 $G $T/core/fileio_0/jm ;;
+esac

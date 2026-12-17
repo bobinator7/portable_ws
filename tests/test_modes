@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# v2: upgrade over v1, sharing the SSD with a v1 machine, Docker mode without sudo, JMicron bridge, forged headers, cleanup.
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+V1=../portable_ws FORGE=forge.py
+snap() { r "$1" 'find /etc /usr/local /home /run/portable-ws /var/lib/systemd -xdev \( -name "*.journal" -o -path "*/docker/*" -o -name "timers" \) -prune -o -print 2>/dev/null | grep -vE "resolv|systemd/(timers|random|timesync|catalog)|\.sudo_as_admin|\.ssh|/usr/local/bin/pws|viminfo|mtab|/home/[^/]*/\.docker|\.cache|/home/[^/]*/\.(config|local|local/state)$" | sort; ls /dev/mapper; docker ps -aq; docker images -q --filter label=app=portable-ws; cat /sys/module/usb_storage/parameters/quirks 2>/dev/null'; }
+./vm reset A; ./vm reset B; ./vm disk ssd 1G; deploy B
+
+echo "--- v1 installed on A, then upgraded"
+before=$(snap A)
+./vm put A $V1 /usr/local/bin/pws; r A 'chmod 755 /usr/local/bin/pws'; u A 'mkdir -p workspace; echo v1data > workspace/v1.txt'
+./vm plug A bot ssd; sleep 3; printf 'y\npw-recovery\npw-recovery\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' >/dev/null 2>&1; u A 'sudo pws install' >/dev/null; sleep 8
+./vm stop A; ./vm start A; ./vm plug A bot ssd; sleep 4
+ok "baseline: v1 leaves no usable USB disk after a reboot" '[[ -z $(r A "ls /dev/sd* 2>/dev/null") ]]'
+deploy A; UUID=$(r A "sed -n 's/^LUKS_UUID=\"\(.*\)\"/\1/p' /etc/default/portable-ws")
+u A 'echo editedunderv1 > workspace/e.txt; sudo pws install'; sleep 10; synced A
+ok "v2 install repairs USB storage and syncs" '[[ -n $(r A "ls /dev/sda") && $(u A "sudo pws status") == *"Unconfirmed: 0"* ]]'
+ok "v1 files are gone" '[[ -z $(r A "ls /etc/modprobe.d/99-portable* /etc/tmpfiles.d/99-portable* /etc/sysctl.d/90-portable* 2>/dev/null") ]]'
+ok "an edit v1 never pushed is kept" '[[ $(u A "cat workspace/e.txt .workspace.conflict/*/e.txt 2>/dev/null") == editedunderv1 ]]'
+u A 'echo fromv2 > workspace/v2.txt'; synced A; u A 'sudo pws eject'; ./vm unplug A
+
+echo "--- B still runs v1"
+./vm put B $V1 /usr/local/bin/pws1; r B 'chmod 755 /usr/local/bin/pws1'; key_to B; ./vm plug B bot ssd; sleep 3; u B "sudo LUKS_UUID=$UUID pws1 install" >/dev/null; sleep 12
+ok "v1 machine reads what v2 wrote" '[[ $(u B "cat workspace/v2.txt") == fromv2 ]]'
+ok "v2 adds nothing to a v1 workspace" '[[ $(u B "ls -A workspace | grep -c -e _ws -e stamp") == 0 ]]'
+u B 'echo byv1 > workspace/v1.txt; rm workspace/v2.txt'; sleep 6; ./vm unplug B; sleep 1; ./vm plug A bot ssd; sleep 10; synced A
+ok "v2 notices v1's push and pulls" '[[ $(u A "cat workspace/v1.txt; ls workspace/v2.txt 2>/dev/null") == byv1 ]]'
+u A 'sudo pws eject'; ./vm unplug A
+./vm plug B bot ssd; sleep 8; u B 'sudo pws1 cleanup --purge-workspace' >/dev/null; ./vm unplug B
+
+echo "--- Docker mode on B, user without sudo"
+export U=nosudo
+r A 'cat /etc/portable-ws.key' | AS=nosudo ./vm sh B 'mkdir -p ~/.config/portable-ws && cat > ~/.config/portable-ws/portable-ws.key'
+beforeB=$(snap B); ./vm stop B; ./vm start B # modules not loaded yet
+echo "dm_crypt loaded: $(r B 'lsmod | grep -c dm_crypt')"; ./vm plug B bot ssd; sleep 3
+for i in 1 2 3; do out=$(u B 'pws install'); [[ $out == *'failed to resolve source'* ]] || break; sleep 30; done; echo "$out"; sleep 10
+ok "installs without sudo" '[[ $out == *"Installed (docker)"* ]]'
+ok "pulls, files owned by the user" '[[ $(u B "cat workspace/v1.txt; stat -c %U workspace/v1.txt") == $'"'byv1\nnosudo'"' ]]'
+u B 'echo dock > workspace/dock.txt'; out=$(u B 'pws eject'); ok "eject works" '[[ $out == *"Safe to unplug"* ]]'
+./vm unplug B; sleep 2; ./vm plug B bot ssd; sleep 8; u B 'echo dock2 > workspace/dock2.txt'; ./vm unplug B; sleep 3
+ok "unplug closes the mapper" '[[ -z $(r B "ls /dev/mapper | grep portable") ]]'
+./vm plug B bot ssd; sleep 10; u B 'pws status'; u B 'docker logs portable-ws-nosudo 2>&1 | tail -5'
+./vm stop B; ./vm start B; ./vm plug B bot ssd; sleep 12; u B 'echo afterboot > workspace/ab.txt'; sleep 5; u B 'pws eject'
+./vm unplug B; ./vm plug A bot ssd; sleep 10
+unset U; synced A; ok "container survives a reboot; all edits reach A" '[[ $(u A "cat workspace/dock.txt workspace/dock2.txt workspace/ab.txt") == $'"'dock\ndock2\nafterboot'"' ]]'
+echo "--- open/close cycles next to host udevd (docker)"
+u A 'sudo pws eject'; ./vm unplug A; ./vm plug B bot ssd; sleep 8; export U=nosudo
+good=0; for i in $(seq 25); do u B "echo $i > workspace/c.txt" ; [[ $(u B 'timeout 60 pws eject') == *Safe* ]] && good=$((good+1)); done
+ok "25 of 25 eject cycles in docker" '(( good == 25 ))'; ok "no udev semaphores leak" '[[ $(r B "ipcs -s | grep -c ^0x") == 0 ]]'
+echo "--- docker init on a second disk"
+./vm unplug B; mv "$SIM_DIR/ssd.raw" "$SIM_DIR/keep.raw"; ./vm disk ssd 300M; ./vm plug B bot ssd; sleep 3
+AS=nosudo ./vm sh B "python3 - <<'P'
+import pty,os,time,select
+pid,fd=pty.fork()
+if pid==0: os.execvp('pws',['pws','init-ssd','/dev/sda'])
+buf=b'';ans=[(b'[y/N]',b'y\n'),(b'Enter new passphrase',b'pw-recovery\n'),(b'Verify',b'pw-recovery\n')]
+while True:
+  try: d=os.read(fd,4096)
+  except OSError: break
+  if not d: break
+  buf+=d
+  if ans and ans[0][0] in buf: os.write(fd,ans.pop(0)[1]); buf=b''
+  os.write(1,d)
+P" 2>&1 | tail -6
+out=$(u B 'pws install'); sleep 10; echo "$out"; ok "docker init + install picks up the new SSD" '[[ $out == *Installed* && $(u B "pws status | tail -1") == *"Unconfirmed: 0"* ]]'
+
+echo "--- cleanup"
+u B 'pws cleanup --purge-workspace'; afterB=$(snap B); diff <(echo "$beforeB" | grep -v portable-ws) <(echo "$afterB") && d=same || d=differs
+ok "docker cleanup leaves nothing" '[[ $d == same ]]'
+unset U; ./vm unplug B; mv "$SIM_DIR/keep.raw" "$SIM_DIR/ssd.raw"
+./vm plug A bot ssd; sleep 8; synced A; u A 'sudo pws cleanup --purge-workspace'; after=$(snap A); diff <(echo "$before") <(echo "$after") && d=same || d=differs
+ok "systemd cleanup leaves nothing" '[[ $d == same ]]'; ./vm unplug A
+
+echo "--- JMicron bridge (152d:0583) that starts on uas"
+./vm put A jm152d /usr/local/bin/jm152d; r A 'chmod 755 /usr/local/bin/jm152d; jm152d up; jm152d plug; sleep 4; readlink -f /sys/class/block/sda | grep -o "/usb[0-9].*"; lsusb -t | grep -i stor; lsusb -t | grep -i uas'
+drv() { r A 'for d in /sys/class/block/sd?; do p=$(readlink -f $d); basename $(readlink -f ${p%/host[0-9]*}/driver); done'; }
+ok "bridge starts on uas" '[[ $(drv) == uas ]]'
+deploy A; u A 'mkdir -p workspace; echo jm > workspace/jm.txt'
+printf 'y\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' 2>&1 | tail -3; sleep 3
+printf 'y\npw-recovery\npw-recovery\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' 2>&1 | tail -3; u A 'sudo pws install'; sleep 8
+r A 'jm152d unplug; sleep 3; jm152d plug'; sleep 14; synced A
+ok "replugged bridge is switched to usb-storage by the daemon" '[[ $(drv) == usb-storage ]]'
+ok "quirk string is restored to empty" '[[ $(r A "tr -d \"\\n\\0\" < /sys/module/usb_storage/parameters/quirks | wc -c") == 0 ]]'
+UUID=$(r A "sed -n 's/^LUKS_UUID=\"\(.*\)\"/\1/p' /etc/default/portable-ws"); u A 'echo jm2 > workspace/jm.txt'; out=$(u A 'sudo pws eject'); ok "syncs over the switched bridge" '[[ $out == *Safe* && $(ssd A "cat jm.txt") == *jm2* ]]'
+
+echo "--- forged headers"
+r A 'systemctl stop portable-ws'; ./vm put A "$FORGE" /root/forge.py
+r A "python3 /root/forge.py /dev/disk/by-uuid/$UUID - cipher_null-ecb; sync; cryptsetup luksDump /dev/disk/by-uuid/$UUID | grep cipher:; systemctl start portable-ws"; sleep 12
+ok "null cipher is refused, workspace untouched" '[[ $(logs A | tail -5) == *"not AES encrypted"* && $(u A "cat workspace/jm.txt") == jm2 ]]'
+r A "systemctl stop portable-ws; python3 /root/forge.py /dev/disk/by-uuid/$UUID '\",RUN+=\"/bin/touch /pwned' -; sync; blkid -s UUID -o value /dev/sda"
+r A 'sed -i /LUKS_UUID/d /etc/default/portable-ws'; out=$(u A 'sudo pws install'); echo "$out"; ok "forged UUID is refused at install" '[[ $out != *Installed* ]]'
+summary

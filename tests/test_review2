@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Regression tests for the second and third review.
+. "$(dirname "$(readlink -f "$0")")/lib.sh"
+./vm reset A; ./vm disk ssd 1G; deploy A; u A 'mkdir -p workspace; echo s > workspace/seed'; init_install A bot; sleep 6; synced A
+echo "--- old user config on a systemd machine"
+u A 'mkdir -p .config/portable-ws; printf "LUKS_UUID=\"\"\nLOCAL_DIR=\"/home/dev/workspace\"\n" > .config/portable-ws/config.env'
+out=$(u A 'pws status'); echo "$out" | head -3; ok "status without sudo shows the SSD" '[[ $out == *"$UUID"* ]]'
+r A 'cat /etc/portable-ws.key > /root/key'
+r A 'systemctl kill -s KILL portable-ws; systemctl stop portable-ws; SUDO_USER=dev pws cleanup --keep-workspace' >/dev/null 2>&1
+echo "--- Docker mode"; export U=nosudo
+r A 'cat /root/key' | AS=nosudo ./vm sh A 'mkdir -p ~/.config/portable-ws && cat > ~/.config/portable-ws/portable-ws.key'
+inst() { for _ in 1 2 3; do out=$(u A 'pws install'); [[ $out == *'failed to resolve source'* ]] || break; sleep 20; done; echo "$out" | tail -1; }
+r A 'ls /dev/sd?'; ./vm unplug A; sleep 1; ./vm plug A bot ssd; sleep 3; inst; sleep 8
+ok "desktop notices are connected where /run is shared" '[[ $(u A "docker inspect portable-ws-nosudo") == *"/run/user"* ]]'
+u A 'docker rm -f portable-ws-nosudo' >/dev/null; echo "left open: $(r A 'ls /dev/mapper | grep portable')"; u A 'pws uninstall' >/dev/null
+ok "uninstall closes the SSD after docker rm -f" '[[ -z $(r A "ls /dev/mapper | grep portable") ]]'
+[[ -z $(r A "ls /dev/mapper | grep portable") ]] || r A 'cryptsetup close $(ls /dev/mapper | grep portable)'
+r A 'mount --make-private /run; findmnt -no PROPAGATION /run'; inst; ok "installs where /run is private" '[[ $out == *Installed* ]]'; r A 'mount --make-shared /run'
+inst; sleep 8; u A 'docker rm -f portable-ws-nosudo; pws uninstall; rm -rf .config/portable-ws' >/dev/null; u A 'rm -rf workspace; pws cleanup --purge-workspace'; r A 'ls -la /home/nosudo/.config/portable-ws 2>&1'
+ok "cleanup works without a key and leaves no root-owned folder" '[[ -z $(r A "ls -d /home/nosudo/.config/portable-ws 2>/dev/null; docker images -q portable-ws:local") ]]'
+unset U
+echo "--- Docker mode with sudo, no workspace folder yet"
+r A 'rm -rf /home/dev/workspace; install -m 400 /root/key /etc/portable-ws.key'; U=dev; inst() { for _ in 1 2 3; do out=$(u A 'sudo RUNTIME_MODE=docker pws install'); [[ $out == *'failed to resolve source'* ]] || break; sleep 20; done; echo "$out" | tail -1; }
+inst; sleep 10; r A 'ls -ld /home/dev/workspace; docker logs --tail 4 portable-ws-dev'
+ok "Docker mode with sudo creates the workspace for the user and fills it" '[[ $(r A "stat -c %U /home/dev/workspace /home/dev/workspace/seed" | xargs) == "dev dev" ]]'
+u A 'sudo RUNTIME_MODE=docker pws uninstall' | tail -1; unset U; ./vm unplug A
+echo "--- JMicron bridge unplugged while it is being switched"
+./vm reset A; deploy A; u A 'mkdir -p workspace; echo jm > workspace/jm'; ./vm put A jm152d /usr/local/bin/jm152d; r A 'chmod 755 /usr/local/bin/jm152d; jm152d up; jm152d plug; sleep 4'
+drv() { r A 'for d in /sys/class/block/sd?; do p=$(readlink -f $d); basename $(readlink -f ${p%/host[0-9]*}/driver); done'; }
+printf 'y\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' >/dev/null 2>&1; sleep 3; printf 'y\npw-recovery\npw-recovery\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' 2>&1 | tail -1; u A 'sudo pws install' | tail -1; sleep 8
+r A 'jm152d unplug; sleep 3; n=$(journalctl -u portable-ws | grep -c Switching); jm152d plug; for i in $(seq 100); do [ $(journalctl -u portable-ws | grep -c Switching) -gt $n ] && break; sleep 0.1; done; sleep 0.8; jm152d unplug; sleep 5; jm152d plug'; sleep 14; logs A | tail -8
+ok "the next plug-in still gets the stable driver" '[[ $(drv) == usb-storage ]]'
+summary

@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# VM harness for portable_ws. qemu runs unprivileged inside the docker container $BOX; nothing touches host devices.
+#   vm up | down                    start / remove the container (down kills both guests; images stay)
+#   vm reset A|B                    (re)start guest from the clean "ready" image, about 15 s
+#   vm start A|B / stop A|B         boot keeping its disk / clean shutdown
+#   vm kill A|B                     power loss: SIGKILL qemu (guest RAM and page cache are lost)
+#   vm sh A|B CMD                   run CMD as root (AS=dev|nosudo to change); CMD is one shell string; stdin passed
+#   vm put A|B SRC DST / get A|B SRC DST     copy one file (owner root on put)
+#   vm disk NAME SIZE               create a blank sparse disk, e.g. vm disk ssd 1G ; vm disk small 200M
+#   vm plug A|B [bot|uas] [NAME]    attach NAME (default ssd) as USB; SLOW=bytes/s throttles it
+#   vm unplug A|B                   surprise removal (no warning to the guest)
+#   vm trace A|B on|off|show        log SCSI opcodes; show = count of writes (2a/8a) and SYNCHRONIZE CACHE (35)
+#   vm qmp A|B CMD JSON ...         raw QMP
+# One disk can only be attached to one guest: qemu's image lock refuses the second.
+exec 9>&- # do not inherit the suite lock
+set -euo pipefail
+H="$(dirname "$(readlink -f "$0")")"
+D="${SIM_DIR:-$HOME/.cache/portable-ws-sim}"   # images live here, mounted at /w
+BOX=pws-simbox
+box() { docker exec -i "$BOX" "$@"; }
+op="${1:?see header of $0}"; g="${2:-}"; shift; shift || true
+case "$g" in A) port=2201 ;; B) port=2202 ;; *) port=0 ;; esac
+opts=(-q -i /w/key -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=3 -o ServerAliveInterval=5)
+qmp() { box python3 -I /h/qmp.py "/w/$g.qmp" "$@"; }
+alive() { box sh -c "kill -0 \$(cat /w/$g.pid) 2>/dev/null" 2>/dev/null; }
+
+drop_nodes() { qmp blockdev-del '{"node-name":"slow"}' object-del '{"id":"tg"}' 2>/dev/null || true
+               qmp blockdev-del '{"node-name":"raw"}' 2>/dev/null || true; }
+
+boot() {
+  alive && { echo "guest $g already runs" >&2; exit 1; }
+  box rm -f "/w/$g.trace"
+  box qemu-system-x86_64 -name "$g" -daemonize -pidfile "/w/$g.pid" -machine q35,accel=kvm -cpu host -smp 2 -m "${MEM:-1536}" \
+    -display none -serial "file:/w/$g.serial" -qmp "unix:/w/$g.qmp,server=on,wait=off" \
+    -drive "file=/w/$g.qcow2,if=virtio,discard=unmap,cache=unsafe" -device qemu-xhci,id=xhci \
+    -netdev "user,id=n,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=n -D "/w/$g.trace" ${EXTRA:-}
+  for _ in $(seq 90); do
+    box ssh "${opts[@]}" -p "$port" root@127.0.0.1 "hostnamectl set-hostname host$g" 2>/dev/null && return 0
+    sleep 1
+  done
+  echo "guest $g: no ssh; see $D/$g.serial" >&2; exit 1
+}
+halt() { box sh -c "kill -9 \$(cat /w/$g.pid) 2>/dev/null; rm -f /w/$g.pid" 2>/dev/null || true; }
+
+case "$op" in
+  up)     mkdir -p "$D"; printf 'sim:x:%s:%s::/tmp:/bin/sh\n' "$(id -u)" "$(id -g)" > "$D/passwd"   # ssh needs a passwd entry
+          docker image inspect "$BOX" >/dev/null 2>&1 || docker build -q -t "$BOX" - < "$H/Dockerfile"
+          docker run -d --rm --init --name "$BOX" --user "$(id -u):$(id -g)" --device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" \
+            -v "$D:/w" -v "$H:/h:ro" -v "$D/passwd:/etc/passwd:ro" "$BOX" ;;
+  down)   docker rm -f "$BOX" ;;
+  reset)  halt; box qemu-img create -q -f qcow2 -b ready.qcow2 -F qcow2 "/w/$g.qcow2"; boot ;;
+  start)  boot ;;
+  stop)   box ssh "${opts[@]}" -p "$port" root@127.0.0.1 poweroff || true
+          for _ in $(seq 60); do alive || exit 0; sleep 1; done; echo "still running" >&2; exit 1 ;;
+  kill)   halt ;;
+  sh)     box ssh "${opts[@]}" -p "$port" "${AS:-root}@127.0.0.1" "$@" ;;
+  put)    box ssh "${opts[@]}" -p "$port" root@127.0.0.1 "cat > '$2'" < "$1" ;;
+  get)    box ssh "${opts[@]}" -p "$port" root@127.0.0.1 "cat '$1'" > "$2" ;;
+  disk)   rm -f "$D/$g.raw"; truncate -s "$1" "$D/$g.raw" ;;
+  plug)   bus="${1:-bot}"; node=raw
+          args=(blockdev-add "{\"driver\":\"raw\",\"node-name\":\"raw\",\"file\":{\"driver\":\"file\",\"filename\":\"/w/${2:-ssd}.raw\"}}")
+          if [[ -n "${SLOW:-}" ]]; then node=slow
+            args+=(object-add "{\"qom-type\":\"throttle-group\",\"id\":\"tg\",\"limits\":{\"bps-total\":$SLOW}}"
+                   blockdev-add '{"driver":"throttle","node-name":"slow","throttle-group":"tg","file":"raw"}'); fi
+          if [[ "$bus" == uas ]]; then
+            args+=(device_add '{"driver":"usb-uas","id":"usb","bus":"xhci.0"}'
+                   device_add "{\"driver\":\"scsi-hd\",\"id\":\"lun\",\"bus\":\"usb.0\",\"drive\":\"$node\"}"
+                   qom-set '{"path":"/machine/peripheral/usb","property":"attached","value":true}')   # hotplugged uas starts detached
+          else args+=(device_add "{\"driver\":\"usb-storage\",\"id\":\"usb\",\"bus\":\"xhci.0\",\"drive\":\"$node\"}"); fi
+          qmp "${args[@]}" || { drop_nodes; exit 1; } ;;
+  unplug) qmp device_del '{"id":"usb"}' WAIT DEVICE_DELETED; drop_nodes ;;
+  trace)  case "$1" in
+            on|off) [[ $1 == off ]] || : > "$D/$g.trace"   # restart the count
+                    qmp trace-event-set-state "{\"name\":\"scsi_req_parsed\",\"enable\":$([[ $1 == on ]] && echo true || echo false)}" ;;
+            show)   python3 -I - "$D/$g.trace" <<'PY'
+import re,sys,collections
+c=collections.Counter(int(m) for m in re.findall(r"scsi_req_parsed .*?command (\d+)",open(sys.argv[1]).read()))
+print({f"{k:02x}":v for k,v in sorted(c.items())},"writes",c[0x2a]+c[0x8a],"sync_cache",c[0x35])
+PY
+          esac ;;
+  qmp)    qmp "$@" ;;
+  *)      sed -n '2,18p' "$0"; exit 1 ;;
+esac
