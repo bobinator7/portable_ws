@@ -1,1528 +1,686 @@
 #!/usr/bin/env bash
-# portable-ws: Unified systemd (sudo) + privileged-Docker (no-sudo) NVMe workspace sync
+# portable-ws: the encrypted SSD holds the authoritative workspace, every machine keeps a mirror of it.
+# ext4 records each writable mount. If the last one was ours, push. Otherwise pull, and buffer replaced local edits.
 set -euo pipefail
-export LC_NUMERIC=C
+export LC_ALL=C
 
-# Preserve explicit CLI environment overrides before sourcing config files
-CLI_RUNTIME_MODE="${RUNTIME_MODE:-}"
-CLI_LUKS_UUID="${LUKS_UUID:-}"
-CLI_LOCAL_DIR="${LOCAL_DIR:-}"
-CLI_CONFLICT_DIR="${CONFLICT_DIR:-}"
-CLI_BRIDGE_MODE="${BRIDGE_MODE:-}"
-CLI_EXTRA_BOT_QUIRKS="${EXTRA_BOT_QUIRKS:-}"
-CLI_WS_USER="${WS_USER:-}"
-CLI_KEY_FILE="${KEY_FILE:-}"
-
-IN_CONTAINER="${IN_CONTAINER:-0}"
-RUNTIME_MODE="${RUNTIME_MODE:-auto}"        # auto | systemd | docker
-DOCKER_IMAGE="${DOCKER_IMAGE:-portable-ws:local}"
-BRIDGE_MODE="${BRIDGE_MODE:-auto}"          # auto | bot | uas
-EXTRA_BOT_QUIRKS="${EXTRA_BOT_QUIRKS:-}"    # optional extra vid:pid:u,vid:pid:u
-LUKS_UUID="${LUKS_UUID:-}"
-
-SYS_BIN_FILE="/usr/local/sbin/portable-ws"
-SYS_KEY_FILE="/etc/portable-ws.key"
-SYS_ENV_FILE="/etc/default/portable-ws"
-MODPROBE_CONF="/etc/modprobe.d/99-portable-ws-bridges.conf"
-TMPFILES_CONF="/etc/tmpfiles.d/99-portable-ws-bridges.conf"
-SERVICE_FILE="/etc/systemd/system/portable-ws.service"
-UDEV_FILE="/etc/udev/rules.d/99-portable-ws.rules"
-SYSCTL_FILE="/etc/sysctl.d/90-portable-ws.conf"
-
-RUN_DIR="/run/portable-ws"
-MNT_DIR="${RUN_DIR}/mnt"
-LOCK_FILE="${RUN_DIR}/sync.lock"
-
-DEBOUNCE_SEC="0.5"
-MAX_BATCH_SEC=3
-WATCH_EXCLUDE='(\.git/index\.lock|\.~tmp~|(^|/)(target|node_modules|\.venv|__pycache__|\.cache|build)(/|$))'
-
-# Known broken-UAS bridges forced to Bulk-Only Transport (:u)
-DEFAULT_BOT_QUIRKS="152d:0583:u,152d:a583:u,152d:a580:u,152d:0586:u,152d:0578:u,152d:0562:u,152d:0567:u,152d:1561:u,2537:1066:u,2537:1068:u,174c:5106:u,2109:0715:u,13fd:0840:i,13fd:3940:u"
-
-WS_USER=""
-WS_UID=""
-WS_GID=""
-WS_HOME=""
-HOST_CONFIG_DIR=""
-HOST_KEY_FILE=""
-HOST_ENV_FILE=""
-HOST_BASE_DIR=""
-WS_REL_NAME=""
-LOCAL_DIR="${LOCAL_DIR:-}"
-CONFLICT_DIR="${CONFLICT_DIR:-}"
-STATE_DIR="${STATE_DIR:-}"
-KEY_FILE=""
-CONTAINER_NAME=""
-MAPPER_NAME="portable_ws_init"
-MAPPER_DEV="/dev/mapper/${MAPPER_NAME}"
-EXCLUDE_ARGS=()
-
-ENC_TRANSPORT="unknown"
-ENC_VID_PID="n/a"
-ENC_PRODUCT="Unknown Storage Device"
-ENC_DRIVER="unknown"
-ENC_PROFILE="usb-conservative"
-ENC_ALLOW_DISCARDS=0
-ENC_SYS_BLOCK=""
+BIN=/usr/local/sbin/portable-ws
+ETC_KEY=/etc/portable-ws.key
+ETC_CONF=/etc/default/portable-ws
+UNIT=/etc/systemd/system/portable-ws.service
+RULE=/etc/udev/rules.d/99-portable-ws.rules
+RUN=/run/portable-ws
+MNT=$RUN/mnt
+IMAGE=portable-ws:local
+QUIRKS=/sys/module/usb_storage/parameters/quirks
+BOOT=$(</proc/sys/kernel/random/boot_id)
+# The first one can keep usb_storage from loading.
+OBSOLETE=(/etc/modprobe.d/99-portable-ws-bridges.conf /etc/tmpfiles.d/99-portable-ws-bridges.conf
+  /etc/sysctl.d/90-portable-ws.conf)
 
 log() { printf '[portable-ws] %s\n' "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
 
-canonical_path() {
-  local p="$1" dir base
-  if readlink -f "$p" 2>/dev/null; then
-    return 0
-  fi
-  dir="$(dirname "$p")"
-  base="$(basename "$p")"
-  printf '%s/%s\n' "$(cd "$dir" 2>/dev/null && pwd -P || printf '%s' "$dir")" "$base"
+# Root never writes through the owner's symlinks.
+as_owner() { setpriv --reuid "${OWNER%:*}" --regid "${OWNER#*:}" --clear-groups "$@"; }
+
+notify() {
+  local bus=/run/user/${OWNER%:*}/bus
+  log "$*"
+  [[ $* != "${last_note-}" && -S $bus ]] || return 0
+  last_note=$*
+  as_owner env DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" gdbus call --session --dest org.freedesktop.Notifications \
+    --object-path /org/freedesktop/Notifications --method org.freedesktop.Notifications.Notify \
+    portable-ws 0 '' 'Portable workspace' "$*" '[]' '{}' -- -1 >/dev/null 2>&1 || true
 }
 
-is_safe_removable_dir() {
-  local target="${1:-}" resolved home_resolved=""
-  [[ -n "$target" ]] || return 1
-  resolved="$(canonical_path "$target")"
-  if [[ -n "${WS_HOME:-}" ]]; then
-    home_resolved="$(canonical_path "$WS_HOME")"
-  fi
-  case "$resolved" in
-    ""|"/"|"/root"|"/home"|"/etc"|"/usr"|"/usr/"*|"/var"|"/tmp"|"/dev"|"/proc"|"/sys"|"/run"|"/opt"|"/srv"|"/mnt"|"/media"|"/ws-base"|"/ws-config")
-      return 1
-      ;;
-  esac
-  if [[ -n "$home_resolved" && "$resolved" == "$home_resolved" ]]; then
-    return 1
-  fi
-  if [[ -n "${HOME:-}" && "$resolved" == "$(canonical_path "$HOME")" ]]; then
-    return 1
-  fi
-  return 0
+# Parsed, never executed. The environment wins.
+load_config() {
+  local k v
+  while IFS='=' read -r k v; do
+    case $k in
+      LUKS_UUID | LOCAL_DIR | WS_USER | BRIDGE_MODE)
+        v=${v#\"}
+        [[ -n ${!k-} ]] || printf -v "$k" %s "${v%\"}"
+        ;;
+    esac
+  done <"$1"
 }
 
-set_mapper_vars() {
-  if [[ -n "${LUKS_UUID:-}" ]]; then
-    MAPPER_NAME="portable_ws_${LUKS_UUID%%-*}"
-  else
-    MAPPER_NAME="portable_ws_init"
-  fi
-  MAPPER_DEV="/dev/mapper/${MAPPER_NAME}"
+load_etc() { ! grep -qsx "WS_USER=\"${WS_USER:-.*}\"" "$ETC_CONF" || load_config "$ETC_CONF"; }
+
+save_config() {
+  printf '%s="%s"\n' LUKS_UUID "${LUKS_UUID-}" LOCAL_DIR "$LOCAL_DIR" WS_USER "$WS_USER" BRIDGE_MODE "${BRIDGE_MODE-}" >"$CONF"
 }
 
 init_context() {
-  if [[ "$IN_CONTAINER" == "1" ]]; then
-    KEY_FILE="$SYS_KEY_FILE"
-    WS_UID="${WS_UID:?Missing WS_UID in container}"
-    WS_GID="${WS_GID:?Missing WS_GID in container}"
-    WS_USER="${WS_UID}"
-    LOCAL_DIR="${LOCAL_DIR:-/ws-base/workspace}"
-    CONFLICT_DIR="${CONFLICT_DIR:-$(dirname "$LOCAL_DIR")/.$(basename "$LOCAL_DIR").conflict}"
-    STATE_DIR="${STATE_DIR:-/ws-config/state}"
-    set_mapper_vars
-    return 0
-  fi
-
-  local cfg_ws_user=""
-  if (( EUID == 0 )) && [[ -r "$SYS_ENV_FILE" ]]; then
-    # shellcheck disable=SC1090
-    source "$SYS_ENV_FILE"
-    cfg_ws_user="${WS_USER:-}"
-  fi
-
-  if (( EUID == 0 )); then
-    if [[ -n "$CLI_WS_USER" && "$CLI_WS_USER" != "$cfg_ws_user" ]]; then
-      WS_USER="$CLI_WS_USER"
-      WS_UID="$(id -u "$WS_USER")"
-      WS_GID="$(id -g "$WS_USER")"
-      WS_HOME="$(getent passwd "$WS_USER" | cut -d: -f6)"
-      LOCAL_DIR=""
-      CONFLICT_DIR=""
-    else
-      WS_USER="${WS_USER:-${SUDO_USER:-$(id -un 1000 2>/dev/null || echo root)}}"
-      WS_UID="${WS_UID:-$(id -u "$WS_USER")}"
-      WS_GID="${WS_GID:-$(id -g "$WS_USER")}"
-      WS_HOME="${WS_HOME:-$(getent passwd "$WS_USER" | cut -d: -f6)}"
-    fi
-    if [[ -z "$WS_HOME" ]]; then
-      WS_HOME="$(eval printf '%s' "~${WS_USER}" 2>/dev/null || printf '/root')"
-    fi
+  if [[ -n ${IN_CONTAINER-} ]]; then # LOCAL_DIR, OWNER, LUKS_UUID and BRIDGE_MODE come from docker run
+    KEY=$ETC_KEY
   else
-    WS_USER="${CLI_WS_USER:-$(id -un 2>/dev/null || id -u)}"
-    WS_UID="$(id -u)"
-    WS_GID="$(id -g)"
-    WS_HOME="${HOME}"
-  fi
-
-  HOST_CONFIG_DIR="${HOST_CONFIG_DIR:-${WS_HOME}/.config/portable-ws}"
-  HOST_KEY_FILE="${HOST_KEY_FILE:-${HOST_CONFIG_DIR}/portable-ws.key}"
-  HOST_ENV_FILE="${HOST_CONFIG_DIR}/config.env"
-
-  if (( EUID != 0 )); then
-    if [[ -r "$HOST_ENV_FILE" ]]; then
-      # shellcheck disable=SC1090
-      source "$HOST_ENV_FILE"
-    elif [[ -r "$SYS_ENV_FILE" ]]; then
-      # shellcheck disable=SC1090
-      source "$SYS_ENV_FILE"
+    if ((EUID == 0)); then
+      CONF=$ETC_CONF KEY=$ETC_KEY
+      load_etc
+      WS_USER=${WS_USER:-${SUDO_USER-}}
+      [[ -n $WS_USER ]] || die "Cannot tell whose workspace this is. Use sudo, or set WS_USER."
+      WS_HOME=$(getent passwd "$WS_USER" | cut -d: -f6) || die "Unknown user: $WS_USER"
+    else
+      WS_USER=$(id -un) WS_HOME=$HOME
+      CONF=$HOME/.config/portable-ws/config.env KEY=$HOME/.config/portable-ws/portable-ws.key
+      if [[ ! -e $UNIT && -r $CONF ]]; then load_config "$CONF"; else load_etc; fi
     fi
-  elif [[ -z "${LUKS_UUID:-}" && -r "$HOST_ENV_FILE" ]]; then
-    # shellcheck disable=SC1090
-    source "$HOST_ENV_FILE"
+    OWNER=$(id -u "$WS_USER"):$(id -g "$WS_USER")
+    LOCAL_DIR=$(readlink -m "${LOCAL_DIR:-$WS_HOME/workspace}")
+    # Synced with --delete: never a top-level directory, a home, or a parent of one.
+    [[ $LOCAL_DIR == /*/* && $(readlink -m "$WS_HOME")/ != "$LOCAL_DIR"/* && $LOCAL_DIR != *[:\"$'\n']* ]] ||
+      die "Unsafe LOCAL_DIR: $LOCAL_DIR"
+    NAME=portable-ws-$WS_USER
+    BACKEND=$(backend)
   fi
-
-  if [[ -n "$CLI_RUNTIME_MODE" ]];     then RUNTIME_MODE="$CLI_RUNTIME_MODE"; fi
-  if [[ -n "$CLI_LUKS_UUID" ]];        then LUKS_UUID="$CLI_LUKS_UUID"; fi
-  if [[ -n "$CLI_LOCAL_DIR" ]];        then LOCAL_DIR="$CLI_LOCAL_DIR"; fi
-  if [[ -n "$CLI_CONFLICT_DIR" ]];     then CONFLICT_DIR="$CLI_CONFLICT_DIR"; fi
-  if [[ -n "$CLI_BRIDGE_MODE" ]];      then BRIDGE_MODE="$CLI_BRIDGE_MODE"; fi
-  if [[ -n "$CLI_EXTRA_BOT_QUIRKS" ]]; then EXTRA_BOT_QUIRKS="$CLI_EXTRA_BOT_QUIRKS"; fi
-
-  LOCAL_DIR="${LOCAL_DIR:-${WS_HOME}/workspace}"
-  CONFLICT_DIR="${CONFLICT_DIR:-$(dirname "$LOCAL_DIR")/.$(basename "$LOCAL_DIR").conflict}"
-  STATE_DIR="${STATE_DIR:-${WS_HOME}/.local/state/portable-ws}"
-  KEY_FILE="${CLI_KEY_FILE:-$SYS_KEY_FILE}"
-  CONTAINER_NAME="${CONTAINER_NAME:-portable-ws-${WS_USER}}"
-  set_mapper_vars
+  LUKS_UUID=${LUKS_UUID-}
+  CONFLICT_DIR=${LOCAL_DIR%/*}/.${LOCAL_DIR##*/}.conflict
+  STATE=$LOCAL_DIR/_ws-state # not hidden: "rm -rf mirror/*" must remove it too
+  RAW=/dev/disk/by-uuid/$LUKS_UUID
+  MAP=portable_ws_${LUKS_UUID%%-*}
 }
 
-has_systemd_artifacts() {
-  [[ -e "$SERVICE_FILE" || -e "$UDEV_FILE" || -e "$SYS_ENV_FILE" || \
-     -e "$MODPROBE_CONF" || -e "$TMPFILES_CONF" || -e "$SYSCTL_FILE" || \
-     -e "$SYS_KEY_FILE" || -e "$SYS_BIN_FILE" ]]
-}
-
-resolve_install_backend() {
-  case "$RUNTIME_MODE" in
-    systemd)
-      (( EUID == 0 )) || { log "FATAL: RUNTIME_MODE=systemd requires sudo."; exit 1; }
-      [[ -d /run/systemd/system ]] || { log "FATAL: systemd is not PID 1 on this host."; exit 1; }
-      printf 'systemd'
-      ;;
-    docker)
-      ensure_docker
-      printf 'docker'
-      ;;
+backend() {
+  case ${RUNTIME_MODE:-auto} in
+    systemd | docker) echo "$RUNTIME_MODE" ;;
     auto)
-      if (( EUID == 0 )) && [[ -d /run/systemd/system ]]; then
-        printf 'systemd'
-      else
-        ensure_docker
-        printf 'docker'
-      fi
+      if [[ -e $UNIT || ($EUID == 0 && -d /run/systemd/system) ]]; then echo systemd; else echo docker; fi
       ;;
-    *)
-      log "FATAL: Invalid RUNTIME_MODE='${RUNTIME_MODE}' (expected auto|systemd|docker)."
-      exit 1
-      ;;
+    *) die "RUNTIME_MODE must be auto, systemd or docker" ;;
   esac
 }
 
-detect_active_backend() {
-  if [[ "$RUNTIME_MODE" == "systemd" || "$RUNTIME_MODE" == "docker" ]]; then
-    printf '%s' "$RUNTIME_MODE"
-    return 0
-  fi
-  if command -v docker >/dev/null 2>&1 && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER_NAME"; then
-    printf 'docker'
-  elif has_systemd_artifacts; then
-    printf 'systemd'
+need_root() { [[ $BACKEND == docker || $EUID == 0 ]] || die "This machine uses systemd mode: run with sudo."; }
+
+# sysfs directory of the USB interface behind a disk or partition.
+usb_interface() {
+  local dir
+  dir=$(readlink -f "/sys/class/block/$(basename "$(readlink -m "$1")")")
+  echo "${dir%/host[0-9]*}"
+}
+
+# Rebinds a bridge that is unreliable with uas to usb-storage. The quirk is only read while probing.
+# Succeeds if the device was re-probed.
+force_bot() {
+  local intf usb id old glob
+  case ${BRIDGE_MODE:-auto} in auto) glob='152d:*' ;; bot) glob='*' ;; *) return 1 ;; esac
+  intf=$(usb_interface "$1")
+  usb=${intf%/*}
+  [[ $(readlink "$intf/driver") == */uas ]] || return 1
+  id=$(<"$usb/idVendor"):$(<"$usb/idProduct")
+  # shellcheck disable=SC2053
+  [[ $id == $glob ]] || return 1
+  log "Switching USB bridge $id from uas to usb-storage"
+  old=$(<"$QUIRKS")
+  echo "$id:u" >"$QUIRKS"
+  echo 0 >"$usb/authorized"
+  sleep 0.5
+  echo 1 >"$usb/authorized"
+  sleep 2 # until the driver is bound and udev has recreated the device links
+  printf '%s\0' "$old" >"$QUIRKS" # NUL: restores an empty value too
+  [[ ! -e $usb || $(readlink "$intf/driver") == */usb-storage ]] || { log "Bridge $id stays on uas"; BRIDGE_MODE=uas; }
+}
+
+open_ssd() {
+  cryptsetup open --type luks2 --key-file "$KEY" "$1" "$MAP" || return 1
+  # A forged header can switch encryption off, and cryptsetup opens it.
+  [[ $(cryptsetup status "$MAP") =~ cipher:\ *aes- ]] || { log "The SSD is not AES encrypted. Its header may have been tampered with."; return 1; }
+}
+
+mount_ssd() { mkdir -p "$MNT" && mount -t ext4 -o "$1,noatime,nodelalloc,errors=remount-ro" "/dev/mapper/$MAP" "$MNT"; }
+
+# umount alone hides write errors.
+unmount_ssd() { sync -f "$MNT" && umount "$MNT"; }
+
+close_ssd() {
+  [[ -z ${watcher-} ]] || kill "$watcher" 2>/dev/null || true
+  watcher=
+  ! mountpoint -q "$MNT" || umount "$MNT" || return 1
+  [[ ! -e /dev/mapper/$MAP ]] || cryptsetup close "$MAP" || return 1
+  # The mirror is on disk: the token may outlive this boot.
+  local saved
+  sync -f "$LOCAL_DIR" 2>/dev/null && saved=$(as_owner cat "$STATE/token" 2>/dev/null) || return 0
+  save_token "${saved% "$BOOT"}"
+}
+
+retry=() # rsync options after a failed push
+full=''  # a full comparison is due
+
+# Identifies the last writable mount. The inode disowns a copied, possibly incomplete mirror.
+token() {
+  local t
+  t=$(TZ=UTC dumpe2fs -h "/dev/mapper/$MAP" 2>/dev/null | sed -n 's/^Last mount time: *//p')
+  [[ -n $t ]] && echo "$t $(stat -c %i "$STATE" 2>/dev/null)"
+}
+
+save_token() { as_owner tee "$STATE/token" <<<"$1" >/dev/null; }
+
+# Another boot id: the machine crashed before the mirror was on disk.
+known() {
+  local saved
+  saved=$(as_owner cat "$STATE/token" 2>/dev/null) || return 1
+  [[ $saved == "$1" || $saved == "$1 $BOOT" ]]
+}
+
+# .wsignore as regexes: skip_d for folders, skip for everything. If a line has no equivalent, none is used and simple=''.
+read_ignores() {
+  local lines plain='A-Za-z0-9._*?/@%=,:~-'
+  to_regex() {
+    sed -E "$1; s/^[^/]/<&/; s/^\///; s/^<\*\*\//</; s/\./\\\\./g; s/\?/[^\/]/g; s/\*\*/>/g; s/\*/[^\/]*/g
+      s/>/.*/g; s/</(.*\/)?/; s/^/|/" <<<"$lines" | tr -d '\n'
+  }
+  simple='' skip_d=_ws-state skip='(.*/)?\.git/index\.lock'
+  lines=$(sed -E 's/\r$//; /^\s*([#;]|$)/d; /^\/+$/d' "$LOCAL_DIR/.wsignore" 2>/dev/null) || true
+  ! grep -q "[^$plain]" <<<"$lines" || return 0
+  simple=1
+  [[ -n $lines ]] || return 0
+  skip_d+=$(to_regex '/\/$/!d; s/\/$//')
+  skip+=$(to_regex '/\/$/d')
+}
+
+# find_unignored PATH... -- TESTS
+find_unignored() {
+  local paths=()
+  while [[ $1 != -- ]]; do paths+=("$1") && shift; done
+  shift
+  find "${paths[@]}" -regextype posix-extended \( -type d -regex "\./($skip_d)" -o -regex "\./($skip)" \) -prune -o "$@"
+}
+
+# Kernel timestamps have ticks of up to 10 ms: an edit in the same tick must come before the comparison.
+stamp() { as_owner touch "$STATE/$1" && sleep 0.02; }
+
+# A stamp from the future means the clock was set back.
+stamp_usable() { [[ -n $(find "$STATE/stamp" ! -newermt now 2>/dev/null) ]]; }
+
+# Paths changed since everything was last known to be on the SSD.
+changed() {
+  stamp_usable || { echo "unknown: no usable time of the last sync"; return; }
+  read_ignores
+  (cd "$LOCAL_DIR" && find_unignored . -- -cnewer "$STATE/stamp" "$@") 2>/dev/null || true # files may vanish
+}
+
+# mirror FROM TO [rsync options]. The filters remove staging directories of an interrupted run.
+mirror() {
+  local from=$1 to=$2 ignore=$1/.wsignore
+  shift 2
+  [[ -f $ignore ]] || ignore=$LOCAL_DIR/.wsignore
+  [[ -f $ignore ]] || ignore=/dev/null
+  rsync -rlptH --modify-window=-1 --filter='-s .~tmp~' --filter='R .~tmp~' --exclude=/.ws-authority \
+    --exclude=/_ws-state --exclude=/lost+found --include=/.wsignore --exclude-from=- "$@" "$from/" "$to/" <"$ignore"
+}
+
+make_mirror() {
+  [[ -d $LOCAL_DIR ]] || install -d -o "${OWNER%:*}" -g "${OWNER#*:}" "$LOCAL_DIR" || return 1
+  as_owner mkdir -p -m 0700 "$STATE"
+}
+
+# An interrupted pull can hold the only copy of offline edits: every attempt gets its own backup directory.
+pull() {
+  local new=$CONFLICT_DIR.new diff rc=0
+  log "Pulling from the SSD"
+  [[ ! -L $LOCAL_DIR && ! -L $new ]] || { log "$LOCAL_DIR or $new was replaced by a symlink"; return 1; }
+  make_mirror && install -d -m 0700 -o "${OWNER%:*}" -g "${OWNER#*:}" "$new" || return 1
+  [[ -s $new/OFFLINE_EDITS.txt ]] || changed -print | as_owner tee "$new/OFFLINE_EDITS.txt" >/dev/null || return 1
+  rm -f "$STATE/token" "$STATE/no-delete"
+  mount_ssd ro || return 1
+  [[ -e $MNT/.ws-authority ]] || { log "The SSD is not completely initialized: run init-ssd again"; return 1; }
+  mirror "$MNT" "$LOCAL_DIR" --delete-after -og --chown="$OWNER" --backup --backup-dir="$new/$(date +%Y%m%d-%H%M%S)" || rc=$?
+  chown -hR "$OWNER" "$new" && ((rc == 0)) || return 1
+  if compgen -G "$new/[0-9]*" >/dev/null && [[ -s $new/OFFLINE_EDITS.txt ||
+    -n $(find "$new"/[0-9]* ! -type d -newer "$STATE/stamp" -print -quit) ]]; then
+    rm -rf "$CONFLICT_DIR" && mv "$new" "$CONFLICT_DIR" || return 1
+    notify "Files edited here were replaced by the SSD's. Your versions: .${LOCAL_DIR##*/}.conflict"
   else
-    printf 'none'
+    rm -rf "$new"
   fi
+  stamp stamp || return 1
+  # Edits made during the pull: without a stamp the next comparison is a full one.
+  diff=$(mirror "$MNT" "$LOCAL_DIR" --delete -ni) && [[ -z $diff ]] || rm -f "$STATE/stamp"
+  umount "$MNT" && save_token "$(token) $BOOT"
 }
 
-as_ws_user() {
-  if (( EUID != 0 )); then
-    "$@"
-  elif command -v su-exec >/dev/null 2>&1; then
-    su-exec "${WS_UID}:${WS_GID}" "$@"
-  elif command -v setpriv >/dev/null 2>&1; then
-    setpriv --reuid="$WS_UID" --regid="$WS_GID" --init-groups "$@" 2>/dev/null || \
-      setpriv --reuid="$WS_UID" --regid="$WS_GID" --clear-groups "$@"
-  elif command -v runuser >/dev/null 2>&1; then
-    runuser -u "$WS_USER" -- "$@"
+# push [LIST]: only the paths in this file, or everything. Returns 2 if a retry makes sense.
+push() {
+  local rc=0 delete=("${retry[@]:---delete-after}")
+  mount_ssd rw && save_token "$(token) $BOOT" || return 1
+  # With a new ignore list, "missing here" can mean "was ignored here": delete nothing, then pull.
+  [[ ! -e $MNT/.ws-authority || ! -e $LOCAL_DIR/.wsignore && ! -e $MNT/.wsignore ]] ||
+    cmp -s "$LOCAL_DIR/.wsignore" "$MNT/.wsignore" || as_owner touch "$STATE/no-delete"
+  if [[ -e $STATE/no-delete ]]; then
+    delete=()
+    [[ -e $LOCAL_DIR/.wsignore ]] || rm -f "$MNT/.wsignore"
+  elif (($# && ! ${#retry[@]})); then
+    mirror "$LOCAL_DIR" "$MNT" --no-r -d --delete-after --delete-missing-args --force --delay-updates \
+      --files-from="$1" 2>/dev/null || rc=$?
+    ((rc != 0 && rc != 24)) || { unmount_ssd; return; } # 24: a file vanished meanwhile
+    rc=0
+  fi
+  stamp stamp.new || return 1
+  mirror "$LOCAL_DIR" "$MNT" "${delete[@]}" || rc=$?
+  if ((rc == 0 || rc == 24)); then
+    retry=() last_note='' full=''
+    touch "$MNT/.ws-authority" && unmount_ssd && mv "$STATE/stamp.new" "$STATE/stamp" || return 1
+    [[ ! -e $STATE/no-delete ]] || rm -f "$STATE/token"
   else
-    sudo -u "#${WS_UID}" "$@"
+    retry=(--delete-before) full=1 # full SSD: free space first, then copy what fits
+    umount "$MNT" && sleep 1 && [[ -b $RAW ]] || return 1 # unplugged
+    notify "Not everything could be copied to the SSD (rsync error $rc). Retrying; see 'portable-ws logs'."
+    return 2
   fi
 }
 
-notify_user() {
-  local bus="/run/user/${WS_UID}/bus"
-  if [[ -S "$bus" ]] && command -v notify-send >/dev/null 2>&1; then
-    as_ws_user env DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" \
-      notify-send -a "Portable Workspace" "$1" "$2" 2>/dev/null || true
-  fi
+# Writes the paths to push to $RUN/list: those in $RUN/new and, unless $1 is "events", all changed ones.
+# Files that are still being written wait in $RUN/busy, 1 s per 50 MB, unless $1 is "last".
+list_changes() {
+  local now=$EPOCHSECONDS
+  [[ $1 != last ]] || now=99999999999
+  (
+    cd "$LOCAL_DIR" || exit
+    {
+      sed -n 's|^[^ ]* \./|./|p' "$RUN/new"
+      # A new or moved folder arrives with contents.
+      mapfile -t trees < <(sed -nE 's/^(CREATE|MOVED_TO),ISDIR //p' "$RUN/new" | head -n 8000)
+      ((!${#trees[@]})) || find_unignored "${trees[@]}" -- -type d -printf '%p/\n' -o -printf '%p\n' 2>/dev/null
+      [[ $1 == events ]] || changed \( -type d -printf '%p/\n' -o -printf '%p\n' \)
+    } | sort -u >"$RUN/paths"
+    xargs -r -d '\n' stat -c '%b %Y %n' <"$RUN/paths" >"$RUN/stat" 2>/dev/null
+    # rsync would follow a symlink in the folder part: keep only real folders.
+    sed 's|/[^/]*$||' "$RUN/paths" | sort -u | xargs -r -d '\n' realpath -m --relative-base=. >"$RUN/real" 2>/dev/null
+    cd "$RUN" && : >busy && awk -v now="$now" '
+      BEGIN { ok["."] = 1 }
+      FILENAME == "real" { ok["./" $0] = 1; next }
+      FILENAME == "stat" {
+        age = now - $2
+        if (age >= 0 && $1 * 512 > (age + 1) * 5e7) { sub(/^[0-9]+ [0-9]+ /, ""); busy[$0] = 1 }
+        next
+      }
+      { dir = $0; sub(/\/[^\/]*$/, "", dir) }
+      dir in ok { print > ($0 in busy ? "busy" : "/dev/stdout") }' real stat paths >list
+  )
 }
 
-# ==============================================================================
-# SHARED KERNEL QUIRK, SYSFS TOPOLOGY & SYNC ENGINE (SYSTEMD + CONTAINER)
-# ==============================================================================
-
-merge_quirk_csv() {
-  local raw="$1" entry key out=""
-  local -A seen=()
-  IFS=',' read -ra items <<< "${raw,,}"
-  for entry in "${items[@]}"; do
-    entry="${entry//[[:space:]]/}"
-    [[ "$entry" =~ ^[0-9a-f]{4}:[0-9a-f]{4}:[a-z]+$ ]] || continue
-    key="${entry%:*}"
-    if [[ -z "${seen[$key]:-}" ]]; then
-      seen[$key]=1
-      out="${out:+${out},}${entry}"
+# reconcile events|scan|last|full
+reconcile() {
+  local t
+  t=$(token) || return 1
+  if known "$t"; then
+    if [[ $1 == full ]]; then
+      [[ -z $(changed -print -quit) ]] || push || return
+      full=''
+    else
+      stamp stamp.scan && list_changes "$1" || return 1
+      [[ ! -s $RUN/list ]] || push "$RUN/list" || return
+      [[ $1 == events || ! -s $RUN/list || -s $RUN/busy || -n $full ]] || mv "$STATE/stamp.scan" "$STATE/stamp"
     fi
+    [[ ! -e $STATE/token ]] || return 0
+  fi
+  [[ -n $stopping ]] || pull
+}
+
+# $RUN/eject: empty = requested, "ok" = closed until unplugged, anything else = failed.
+eject_requested() { [[ -e $RUN/eject && ! -s $RUN/eject ]]; }
+leaving() { [[ -n $stopping ]] || eject_requested; }
+
+# inotifywait writes to a file: it must never wait for a sync, or the kernel drops events.
+watch() {
+  [[ -z ${watcher-} ]] || kill "$watcher" 2>/dev/null || true
+  read_ignores
+  rm -f "$RUN/events"
+  : >"$RUN/events"
+  : >"$RUN/new"
+  (cd "$LOCAL_DIR" && exec inotifywait -m -r -e close_write,attrib,move,create,delete --format '%e %w%f' \
+    --exclude "^\./($skip_d|$skip)(/|$)" . >>"$RUN/events" 2>&1) &
+  watcher=$!
+  exec 3<"$RUN/events"
+  log "Watching $LOCAL_DIR"
+}
+
+# Moves new events to $RUN/new, until 0.2 s of quiet or for 3 s.
+collect() {
+  local line i before=0 size=1
+  ! IFS= read -r -u 3 line || line+=$'\n'
+  [[ -n $line ]] || return 1
+  printf %s "$line" >"$RUN/new"
+  for ((i = 0; i < 15 && size > before; i++)); do
+    sleep 0.2
+    before=$(stat -c %s "$RUN/new")
+    cat <&3 >>"$RUN/new"
+    size=$(stat -c %s "$RUN/new")
   done
-  printf '%s' "$out"
 }
 
-record_dynamic_quirk() {
-  local quirk="$1"
-  if [[ -n "${STATE_DIR:-}" ]]; then
-    install -d -o "$WS_UID" -g "$WS_GID" "$STATE_DIR" 2>/dev/null || mkdir -p "$STATE_DIR" 2>/dev/null || true
-    printf '%s\n' "$quirk" >> "${STATE_DIR}/added_quirks" 2>/dev/null || true
-    chown "${WS_UID}:${WS_GID}" "${STATE_DIR}/added_quirks" 2>/dev/null || true
-  fi
+# reconcile scan|last, or full if a scan cannot be trusted: it does not see moves.
+sweep() {
+  [[ -n $simple ]] && stamp_usable || full=1
+  kill -0 "$watcher" 2>/dev/null || { full=1 && log "inotifywait is not running: see $RUN/events"; }
+  reconcile "$([[ -n $full ]] && echo full || echo "$1")"
 }
 
-apply_usb_quirks() {
-  local incoming="$1" persist="${2:-}" existing_sys="" existing_cfg="" merged
-  modprobe usb_storage 2>/dev/null || true
-
-  if [[ -r /sys/module/usb_storage/parameters/quirks ]]; then
-    existing_sys="$(tr -d '\n' < /sys/module/usb_storage/parameters/quirks 2>/dev/null || true)"
-  fi
-  if [[ "$IN_CONTAINER" != "1" && -r "$MODPROBE_CONF" ]]; then
-    existing_cfg="$(sed -n 's/^options usb-storage quirks=//p' "$MODPROBE_CONF" 2>/dev/null | tr -d '\n' || true)"
-  fi
-
-  merged="$(merge_quirk_csv "${incoming},${existing_cfg},${existing_sys}")"
-  [[ -n "$merged" ]] || return 0
-
-  if [[ "$persist" == "--persist" && "$IN_CONTAINER" != "1" ]]; then
-    mkdir -p /etc/modprobe.d /etc/tmpfiles.d
-    printf 'options usb-storage quirks=%s\n' "$merged" > "$MODPROBE_CONF"
-    printf 'w /sys/module/usb_storage/parameters/quirks - - - - %s\n' "$merged" > "$TMPFILES_CONF"
-  fi
-  if [[ -w /sys/module/usb_storage/parameters/quirks ]]; then
-    printf '%s' "$merged" > /sys/module/usb_storage/parameters/quirks 2>/dev/null || true
-  fi
-}
-
-strip_ws_usb_quirks() {
-  [[ -w /sys/module/usb_storage/parameters/quirks ]] || return 0
-
-  local existing_sys="" added_dyn="" entry key out=""
-  local -A drop=() keep=()
-
-  existing_sys="$(tr -d '\n' < /sys/module/usb_storage/parameters/quirks 2>/dev/null || true)"
-  [[ -n "${existing_sys//[[:space:]]/}" ]] || return 0
-
-  if [[ -n "${STATE_DIR:-}" && -r "${STATE_DIR}/added_quirks" ]]; then
-    added_dyn="$(tr '\n' ',' < "${STATE_DIR}/added_quirks" 2>/dev/null || true)"
-  fi
-  if [[ -n "${HOST_CONFIG_DIR:-}" && -r "${HOST_CONFIG_DIR}/state/added_quirks" ]]; then
-    added_dyn="${added_dyn},$(tr '\n' ',' < "${HOST_CONFIG_DIR}/state/added_quirks" 2>/dev/null || true)"
-  fi
-
-  local managed="${DEFAULT_BOT_QUIRKS},${EXTRA_BOT_QUIRKS},${added_dyn}"
-  IFS=',' read -ra items <<< "${managed,,}"
-  for entry in "${items[@]}"; do
-    entry="${entry//[[:space:]]/}"
-    if [[ "$entry" =~ ^[0-9a-f]{4}:[0-9a-f]{4}:[a-z]+$ ]]; then
-      drop["${entry%:*}"]=1
-    fi
-  done
-
-  if [[ "$IN_CONTAINER" != "1" && -d /etc/modprobe.d ]]; then
-    local f line qcsv
-    for f in /etc/modprobe.d/*.conf; do
-      [[ -r "$f" && "$f" != "$MODPROBE_CONF" ]] || continue
-      while IFS= read -r line; do
-        if [[ "$line" =~ ^[[:space:]]*# ]]; then continue; fi
-        if [[ "$line" =~ usb[-_]storage.*quirks=([^[:space:]]+) ]]; then
-          qcsv="${BASH_REMATCH[1],,}"
-          IFS=',' read -ra qitems <<< "$qcsv"
-          for entry in "${qitems[@]}"; do
-            if [[ "$entry" =~ ^[0-9a-f]{4}:[0-9a-f]{4}:[a-z]+$ ]]; then
-              keep["${entry%:*}"]=1
-            fi
-          done
-        fi
-      done < "$f"
-    done
-  fi
-
-  IFS=',' read -ra cur_items <<< "${existing_sys,,}"
-  for entry in "${cur_items[@]}"; do
-    entry="${entry//[[:space:]]/}"
-    [[ "$entry" =~ ^[0-9a-f]{4}:[0-9a-f]{4}:[a-z]+$ ]] || continue
-    key="${entry%:*}"
-    if [[ -n "${drop[$key]:-}" && -z "${keep[$key]:-}" ]]; then
+session() {
+  local start pause=0 next=$((SECONDS + 60)) stale=''
+  open_ssd "$RAW" || return 1
+  e2fsck -p "/dev/mapper/$MAP" >&2 || (($? < 4)) || { log "e2fsck needs a manual run"; return 1; }
+  reconcile full || (($? == 2)) || return 1
+  watch
+  while [[ -b $RAW ]] && ! leaving; do
+    if collect; then
+      ! grep -q '^Watches established' "$RUN/new" || full=1 next=0 # covers the gap before the watches
+      ! grep -q ' \./\.wsignore$' "$RUN/new" || stale=1 full=1 next=0
+      (($(wc -l <"$RUN/new") < 8000)) || full=1 # half the kernel's queue: it may have dropped events
+      ((next <= SECONDS + 5 + pause)) || next=$((SECONDS + 5 + pause))
+    elif ((SECONDS < next)); then
+      sleep 0.3
       continue
-    fi
-    out="${out:+${out},}${entry}"
-  done
-
-  if [[ -n "$out" ]]; then
-    printf '%s' "$out" > /sys/module/usb_storage/parameters/quirks 2>/dev/null || true
-  else
-    printf '\0' > /sys/module/usb_storage/parameters/quirks 2>/dev/null || \
-      printf '\n' > /sys/module/usb_storage/parameters/quirks 2>/dev/null || true
-  fi
-}
-
-save_and_raise_inotify_watches() {
-  [[ -w /proc/sys/fs/inotify/max_user_watches ]] || return 0
-  local cur_w
-  cur_w="$(cat /proc/sys/fs/inotify/max_user_watches 2>/dev/null || echo 0)"
-  if [[ -n "${STATE_DIR:-}" && ! -f "${STATE_DIR}/orig_max_user_watches" && "$cur_w" -gt 0 ]]; then
-    install -d -o "$WS_UID" -g "$WS_GID" "$STATE_DIR" 2>/dev/null || mkdir -p "$STATE_DIR" 2>/dev/null || true
-    printf '%s\n' "$cur_w" > "${STATE_DIR}/orig_max_user_watches" 2>/dev/null || true
-    chown "${WS_UID}:${WS_GID}" "${STATE_DIR}/orig_max_user_watches" 2>/dev/null || true
-  fi
-  if (( cur_w < 524288 )); then
-    printf '524288' > /proc/sys/fs/inotify/max_user_watches 2>/dev/null || true
-  fi
-}
-
-restore_inotify_watches() {
-  [[ -w /proc/sys/fs/inotify/max_user_watches ]] || return 0
-  local f orig=""
-  for f in "${STATE_DIR:-}/orig_max_user_watches" "${HOST_CONFIG_DIR:-}/state/orig_max_user_watches"; do
-    if [[ -n "$f" && -r "$f" ]]; then
-      orig="$(tr -d '[:space:]' < "$f" 2>/dev/null || true)"
-      break
-    fi
-  done
-  if [[ "$orig" =~ ^[0-9]+$ ]] && (( orig > 0 )); then
-    printf '%s' "$orig" > /proc/sys/fs/inotify/max_user_watches 2>/dev/null || true
-  fi
-}
-
-restore_usb_port_defaults() {
-  [[ -n "${LUKS_UUID:-}" ]] || return 0
-  local raw_dev="/dev/disk/by-uuid/${LUKS_UUID}" real_dev sys_block cur
-  real_dev="$(readlink -f "$raw_dev" 2>/dev/null || true)"
-  [[ -n "$real_dev" && -b "$real_dev" ]] || return 0
-  sys_block="$(readlink -f "/sys/class/block/$(basename "$real_dev")" 2>/dev/null || true)"
-  [[ -n "$sys_block" ]] || return 0
-  cur="$sys_block"
-  while [[ "$cur" != "/sys/devices" && "$cur" != "/" && "$cur" != "." ]]; do
-    if [[ -f "${cur}/idVendor" && -w "${cur}/power/control" ]]; then
-      printf 'auto' > "${cur}/power/control" 2>/dev/null || true
-      break
-    fi
-    cur="$(dirname "$cur")"
-  done
-}
-
-clamp_max_sectors() {
-  local sys_block="$1" cap_kb="$2" cur_kb hw_kb
-  [[ -w "${sys_block}/queue/max_sectors_kb" ]] || return 0
-  cur_kb="$(cat "${sys_block}/queue/max_sectors_kb" 2>/dev/null || echo 0)"
-  hw_kb="$(cat "${sys_block}/queue/max_hw_sectors_kb" 2>/dev/null || echo "$cap_kb")"
-  if (( hw_kb < cap_kb )); then cap_kb="$hw_kb"; fi
-  if (( cur_kb > cap_kb && cap_kb >= 64 )); then
-    printf '%s' "$cap_kb" > "${sys_block}/queue/max_sectors_kb" 2>/dev/null || true
-  fi
-}
-
-detect_and_tune_enclosure() {
-  local dev_arg="$1" mode="${2:---probe}"
-  local real_dev kname sys_block cur usb_intf_dir="" usb_dev_dir="" disc_bytes=0
-
-  real_dev="$(readlink -f "$dev_arg" 2>/dev/null || true)"
-  [[ -n "$real_dev" && -b "$real_dev" ]] || { log "Block device not found: ${dev_arg}"; return 1; }
-
-  kname="$(basename "$real_dev")"
-  sys_block="$(readlink -f "/sys/class/block/${kname}")"
-  if [[ -f "${sys_block}/partition" ]]; then
-    sys_block="$(dirname "$sys_block")"
-  fi
-  ENC_SYS_BLOCK="$sys_block"
-  disc_bytes="$(cat "${sys_block}/queue/discard_max_bytes" 2>/dev/null || echo 0)"
-
-  cur="$sys_block"
-  while [[ "$cur" != "/sys/devices" && "$cur" != "/" && "$cur" != "." ]]; do
-    if [[ -z "$usb_intf_dir" && -f "${cur}/bInterfaceClass" ]]; then
-      usb_intf_dir="$cur"
-    fi
-    if [[ -f "${cur}/idVendor" && -f "${cur}/idProduct" ]]; then
-      usb_dev_dir="$cur"
-      break
-    fi
-    cur="$(dirname "$cur")"
-  done
-
-  if [[ -z "$usb_dev_dir" && "$(basename "$sys_block")" == nvme* ]]; then
-    ENC_TRANSPORT="pcie-nvme"
-    ENC_VID_PID="pcie"
-    ENC_DRIVER="nvme"
-    ENC_PRODUCT="$(tr -s ' ' < "${sys_block}/device/model" 2>/dev/null | sed 's/^ *//;s/ *$//' || echo "PCIe/USB4 NVMe")"
-    ENC_PROFILE="native-nvme"
-    if [[ "$BRIDGE_MODE" != "bot" ]] && (( disc_bytes > 0 )); then
-      ENC_ALLOW_DISCARDS=1
     else
-      ENC_ALLOW_DISCARDS=0
+      : >"$RUN/new"
     fi
-    return 0
-  fi
-
-  if [[ -n "$usb_dev_dir" ]]; then
-    local vid pid mfg prod
-    vid="$(tr '[:upper:]' '[:lower:]' < "${usb_dev_dir}/idVendor" | tr -d '[:space:]')"
-    pid="$(tr '[:upper:]' '[:lower:]' < "${usb_dev_dir}/idProduct" | tr -d '[:space:]')"
-    mfg="$(cat "${usb_dev_dir}/manufacturer" 2>/dev/null || true)"
-    prod="$(cat "${usb_dev_dir}/product" 2>/dev/null || true)"
-
-    ENC_TRANSPORT="usb"
-    ENC_VID_PID="${vid}:${pid}"
-    ENC_PRODUCT="$(printf '%s %s' "$mfg" "$prod" | tr -s ' ' | sed 's/^ *//;s/ *$//')"
-    if [[ -z "$ENC_PRODUCT" ]]; then ENC_PRODUCT="USB Storage Bridge"; fi
-    ENC_DRIVER="unknown"
-    if [[ -n "$usb_intf_dir" && -L "${usb_intf_dir}/driver" ]]; then
-      ENC_DRIVER="$(basename "$(readlink -f "${usb_intf_dir}/driver")")"
+    if ((SECONDS >= next)); then # whatever inotify missed, and retries
+      start=$SECONDS
+      (($(stat -c %s "$RUN/events") < 100000000)) || stale=1
+      sweep scan || (($? == 2)) || return 1
+      pause=$((10 * (SECONDS - start)))
+      ((pause < 600)) || pause=600
+      next=$((SECONDS + 60 + pause))
+    elif [[ -n $simple && -z $stale && ${#retry[@]} -eq 0 ]]; then
+      reconcile events || (($? == 2)) || return 1
     fi
-
-    case "$BRIDGE_MODE" in
-      bot) ENC_PROFILE="bot-safe" ;;
-      uas) ENC_PROFILE="uas-healthy" ;;
-      *)
-        case "${ENC_VID_PID}" in
-          152d:*|2537:*|13fd:*|174c:5106|2109:0715) ENC_PROFILE="bot-safe" ;;
-          174c:2362|174c:2364|174c:2464|174c:1153|174c:55aa|0bda:9210|0bda:9220|2109:0716) ENC_PROFILE="uas-healthy" ;;
-          *) ENC_PROFILE="usb-conservative" ;;
-        esac
-        ;;
-    esac
-
-    if [[ "$ENC_PROFILE" == "uas-healthy" && "$ENC_DRIVER" == "uas" ]] && (( disc_bytes > 0 )); then
-      ENC_ALLOW_DISCARDS=1
-    else
-      ENC_ALLOW_DISCARDS=0
-    fi
-
-    if [[ "$mode" == "--apply" || "$mode" == "--apply-no-rebind" ]]; then
-      if [[ -w "${usb_dev_dir}/power/control" ]]; then
-        printf 'on' > "${usb_dev_dir}/power/control" 2>/dev/null || true
-      fi
-
-      case "$ENC_PROFILE" in
-        bot-safe)
-          local stamp="${RUN_DIR}/rebind-${vid}-${pid}"
-          if [[ "$mode" == "--apply" && "$ENC_DRIVER" == "uas" && ! -f "$stamp" && -w "${usb_dev_dir}/authorized" ]]; then
-            mkdir -p "$RUN_DIR"
-            touch "$stamp"
-            record_dynamic_quirk "${ENC_VID_PID}:u"
-            apply_usb_quirks "${ENC_VID_PID}:u" --persist
-            log "Bridge ${ENC_VID_PID} (${ENC_PRODUCT}) on UAS; bouncing USB authorization for BOT (usb-storage)..."
-            if [[ "$IN_CONTAINER" != "1" ]] && command -v systemd-run >/dev/null 2>&1; then
-              systemd-run --no-block --quiet --unit="portable-ws-rebind-${vid}-${pid}-$$" \
-                /bin/sh -c 'printf 0 > "$1"; sleep 0.5; printf 1 > "$1"' _ "${usb_dev_dir}/authorized"
-              exit 0
-            else
-              printf '0' > "${usb_dev_dir}/authorized"
-              sleep 0.5
-              printf '1' > "${usb_dev_dir}/authorized"
-              return 2
-            fi
-          fi
-          clamp_max_sectors "$sys_block" 1024
-          ;;
-        usb-conservative)
-          clamp_max_sectors "$sys_block" 2048
-          ;;
-      esac
-    fi
-    return 0
-  fi
-
-  ENC_TRANSPORT="other"
-  ENC_VID_PID="n/a"
-  ENC_DRIVER="block"
-  ENC_PRODUCT="$(basename "$sys_block")"
-  ENC_PROFILE="usb-conservative"
-  ENC_ALLOW_DISCARDS=0
+    [[ -z $stale || -n $full ]] || { stale='' && watch; }
+  done
+  [[ ! -b $RAW ]] || { collect || true; sweep last; }
 }
 
-find_matching_uuid() {
-  local key_path="$1" dev
-  while IFS= read -r dev; do
-    [[ -b "$dev" ]] || continue
-    if cryptsetup open --test-passphrase --key-file "$key_path" "$dev" 2>/dev/null; then
-      blkid -s UUID -o value "$dev"
-      return 0
+daemon() {
+  local rc n
+  install -d -m 0700 "$RUN"
+  rm -f "$RUN/eject"
+  stopping=
+  trap 'stopping=1' TERM INT # a push must not stop halfway
+  close_ssd || true # after a crash
+  (($(</proc/sys/fs/inotify/max_user_watches) >= 524288)) || echo 524288 >/proc/sys/fs/inotify/max_user_watches || true
+  log "Waiting for SSD ${LUKS_UUID:?}"
+  while true; do
+    until [[ -b $RAW ]]; do
+      [[ -z $stopping ]] || exit 0
+      sleep 1
+    done
+    ! force_bot "$RAW" || continue
+    rc=0
+    session || rc=$?
+    close_ssd || rc=1
+    [[ -z $stopping ]] || exit "$rc"
+    ((rc == 0)) || sleep 1 # the device link outlives an unplug briefly
+    if eject_requested; then
+      if [[ $rc == 0 && -b $RAW ]]; then echo ok; else echo "the last sync failed"; fi >"$RUN/eject"
+    elif ((rc)) && [[ -b $RAW ]]; then
+      # Any bridge may be unreliable with uas.
+      [[ ${BRIDGE_MODE:-auto} != auto ]] || BRIDGE_MODE=bot
+      notify "Sync with the SSD failed. Retrying every minute; see 'portable-ws logs'."
     fi
-  done < <(blkid -t TYPE=crypto_LUKS -o device 2>/dev/null || true)
+    n=0 # after an eject wait for the unplug, after a failure one minute
+    while [[ -b $RAW ]] && ! leaving && { [[ $(cat "$RUN/eject" 2>/dev/null) == ok ]] || ((n++ < 60)); }; do sleep 1; done
+    [[ -b $RAW ]] || rm -f "$RUN/eject"
+  done
+}
+
+eject() {
+  [[ -b $RAW ]] || die "The SSD is not attached."
+  [[ -n ${IN_CONTAINER-} ]] || systemctl is-active -q portable-ws.service || die "The daemon is not running."
+  : >"$RUN/eject"
+  log "Final sync..."
+  until [[ -s $RUN/eject ]]; do
+    [[ -b $RAW && -e $RUN/eject ]] || die "NOT synced: the SSD was unplugged."
+    sleep 0.2
+  done
+  [[ $(<"$RUN/eject") == ok ]] || die "NOT ejected: $(<"$RUN/eject")"
+  log "Synced and locked. Safe to unplug."
+}
+
+find_key() {
+  local f
+  [[ -z ${KEY_FILE-} || ! -s $KEY ]] || cmp -s "$KEY_FILE" "$KEY" || die "$KEY is a different key. Move it away first."
+  for f in "$KEY" "${KEY_FILE-}" "$WS_HOME/.config/portable-ws/portable-ws.key" "$PWD/portable-ws.key"; do
+    [[ -s $f ]] || continue
+    [[ $f == "$KEY" ]] || { install -m 0400 "$f" "$KEY" && log "Keyfile copied from $f"; }
+    return 0
+  done
   return 1
 }
 
-flush_device_buffers() {
-  local raw_dev whole_dev
-  if [[ -b "$MAPPER_DEV" ]]; then
-    blockdev --flushbufs "$MAPPER_DEV" 2>/dev/null || true
-  fi
-  if [[ -n "${LUKS_UUID:-}" ]]; then
-    raw_dev="$(readlink -f "/dev/disk/by-uuid/${LUKS_UUID}" 2>/dev/null || true)"
-    if [[ -n "$raw_dev" && -b "$raw_dev" ]]; then
-      blockdev --flushbufs "$raw_dev" 2>/dev/null || true
+find_uuid() {
+  local dev
+  for dev in "$RAW" $(blkid -t TYPE=crypto_LUKS -o device); do
+    if cryptsetup open --test-passphrase --key-file "$KEY" "$dev" &>/dev/null; then
+      blkid -s UUID -o value "$dev"
+      return
     fi
-  fi
-  if [[ -n "$ENC_SYS_BLOCK" ]]; then
-    whole_dev="/dev/$(basename "$ENC_SYS_BLOCK")"
-    if [[ -b "$whole_dev" ]]; then
-      blockdev --flushbufs "$whole_dev" 2>/dev/null || true
-    fi
-  fi
+  done
+  return 1
 }
 
-teardown_session() {
-  if [[ -f "${RUN_DIR}/inotify.pid" ]]; then
-    local ipid
-    ipid="$(cat "${RUN_DIR}/inotify.pid" 2>/dev/null || true)"
-    if [[ -n "$ipid" && "$(cat "/proc/${ipid}/comm" 2>/dev/null || true)" == "inotifywait" ]]; then
-      kill "$ipid" 2>/dev/null || true
-    fi
-    rm -f "${RUN_DIR}/inotify.pid"
-  fi
-  exec 3<&- 2>/dev/null || true
-  if mountpoint -q "$MNT_DIR" 2>/dev/null; then
-    sync -f "$MNT_DIR" 2>/dev/null || sync
-    umount "$MNT_DIR" 2>/dev/null || umount -l "$MNT_DIR" 2>/dev/null || true
-  fi
-  flush_device_buffers
-  if [[ -e "$MAPPER_DEV" ]]; then
-    cryptsetup close "$MAPPER_NAME" 2>/dev/null || dmsetup remove --force --retry "$MAPPER_NAME" 2>/dev/null || true
-  fi
-}
-
-close_all_ws_mappers() {
-  local dm name mp
-  teardown_session
-  for dm in /dev/mapper/portable_ws_* /dev/mapper/portable_ws; do
-    [[ -e "$dm" ]] || continue
-    name="$(basename "$dm")"
-    while IFS= read -r mp; do
-      [[ -n "$mp" ]] || continue
-      sync -f "$mp" 2>/dev/null || sync
-      umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
-    done < <(awk -v dev="$dm" '$1 == dev {print $2}' /proc/mounts 2>/dev/null || true)
-    blockdev --flushbufs "$dm" 2>/dev/null || true
-    cryptsetup close "$name" 2>/dev/null || dmsetup remove --force --retry "$name" 2>/dev/null || true
+check_tools() {
+  local c
+  for c in cryptsetup dumpe2fs rsync inotifywait; do
+    command -v "$c" >/dev/null || die "Missing '$c'. Install the packages cryptsetup e2fsprogs rsync inotify-tools."
   done
 }
 
-mount_ssd() {
-  mkdir -p "$MNT_DIR"
-  mount -o noatime,commit=1,journal_checksum,errors=remount-ro "$MAPPER_DEV" "$MNT_DIR" || return 1
-  mountpoint -q "$MNT_DIR" || return 1
-  if [[ ! -f "${MNT_DIR}/.ws-authority" ]]; then
-    umount "$MNT_DIR" 2>/dev/null || true
-    log "FATAL: Missing .ws-authority sentinel on SSD. Aborting to protect local data."
-    return 1
-  fi
-  find "$MNT_DIR" -name '.~tmp~' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+init_ssd() {
+  local ans
+  [[ -b ${1-} ]] || die "Usage: init-ssd /dev/sdX (see lsblk)"
+  lsblk -o NAME,SIZE,TRAN,MODEL,FSTYPE,LABEL,MOUNTPOINT "$1"
+  read -r -p "ERASE everything on $1? [y/N] " ans
+  [[ $ans == y ]] || die "Nothing changed."
+  if [[ $BACKEND == systemd ]]; then check_tools; else build_image; fi
+  mkdir -p "${KEY%/*}"
+  find_key || (umask 0377 && head -c 4096 /dev/urandom >"$KEY")
+  if [[ $BACKEND == systemd ]]; then format_ssd "$1"; else dock --rm -it "$IMAGE" _format "$1"; fi
+  LUKS_UUID='' # install detects the new SSD
+  save_config
+  log "SSD ready. Next: install"
 }
 
-unmount_ssd() {
-  sync -f "$MNT_DIR" 2>/dev/null || sync
-  umount "$MNT_DIR" || return 1
-  flush_device_buffers
+format_ssd() {
+  ! force_bot "$1" || die "The USB bridge was switched to a safer driver. Check the name with lsblk and run init-ssd again."
+  MAP=portable_ws_init MNT=$RUN/init
+  trap 'close_ssd || true' EXIT
+  close_ssd
+  # A random keyfile needs no slow key derivation.
+  cryptsetup luksFormat -q --type luks2 --key-slot 1 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "$1" "$KEY"
+  log "Choose a recovery passphrase. It opens the SSD if the keyfile is lost."
+  cryptsetup luksAddKey --key-file "$KEY" "$1"
+  open_ssd "$1"
+  mkfs.ext4 -q -L portable_ws -m 0 "/dev/mapper/$MAP"
+  make_mirror
+  log "Copying $LOCAL_DIR to the SSD"
+  push || die "The SSD is not complete."
 }
 
-build_excludes() {
-  EXCLUDE_ARGS=(--exclude='.ws-authority' --exclude='.~tmp~')
-  if [[ -f "${1}/.wsignore" ]]; then
-    EXCLUDE_ARGS+=(--exclude-from="${1}/.wsignore")
-  elif [[ -f "${LOCAL_DIR}/.wsignore" ]]; then
-    EXCLUDE_ARGS+=(--exclude-from="${LOCAL_DIR}/.wsignore")
-  fi
-}
-
-pull_from_ssd() {
-  local stamp_file="${STATE_DIR}/last_sync"
-  (
-    flock -x 9 || exit 1
-    log "Authoritative pull: SSD -> ${LOCAL_DIR}"
-    install -d -o "$WS_UID" -g "$WS_GID" "$LOCAL_DIR" "$STATE_DIR"
-
-    rm -rf "$CONFLICT_DIR"
-    install -d -o "$WS_UID" -g "$WS_GID" "${CONFLICT_DIR}/files"
-
-    if [[ -f "$stamp_file" ]]; then
-      (cd "$LOCAL_DIR" && find . -type f -newer "$stamp_file" > "${CONFLICT_DIR}/OFFLINE_EDITS.txt") || true
-    fi
-
-    mount_ssd || exit 1
-    build_excludes "$MNT_DIR"
-
-    local rc=0
-    rsync -rlptgoDH --numeric-ids --chown="${WS_UID}:${WS_GID}" \
-      --delete-after --delay-updates \
-      --backup --backup-dir="${CONFLICT_DIR}/files" \
-      "${EXCLUDE_ARGS[@]}" \
-      "${MNT_DIR}/" "${LOCAL_DIR}/" || rc=$?
-
-    unmount_ssd || exit 1
-    if (( rc != 0 && rc != 24 )); then exit "$rc"; fi
-
-    chown -R "${WS_UID}:${WS_GID}" "$CONFLICT_DIR"
-    as_ws_user touch "$stamp_file" 2>/dev/null || { touch "$stamp_file" && chown "${WS_UID}:${WS_GID}" "$stamp_file"; }
-
-    local conflicts
-    conflicts="$(find "${CONFLICT_DIR}/files" -type f | wc -l)"
-    if (( conflicts == 0 )); then
-      rm -rf "${CONFLICT_DIR}/files" "${CONFLICT_DIR}/OFFLINE_EDITS.txt"
-      notify_user "SSD Workspace Active" "Mirrored cleanly (${ENC_PROFILE})."
-    else
-      log "Buffered ${conflicts} diverged file(s) in $(basename "$CONFLICT_DIR")"
-      notify_user "SSD Workspace Active" "Buffered ${conflicts} file(s) in $(basename "$CONFLICT_DIR")"
-    fi
-  ) 9>"$LOCK_FILE"
-}
-
-push_to_ssd() {
-  local expected_dev="$1" stamp_file="${STATE_DIR}/last_sync"
-  [[ "$(readlink -f "/dev/disk/by-uuid/${LUKS_UUID}" 2>/dev/null || true)" == "$expected_dev" ]] || return 1
-  (
-    flock -x 9 || exit 1
-    mount_ssd || exit 1
-    build_excludes "$LOCAL_DIR"
-
-    local rc=0
-    rsync -rlptDH --delete-after --delay-updates \
-      "${EXCLUDE_ARGS[@]}" \
-      "${LOCAL_DIR}/" "${MNT_DIR}/" || rc=$?
-
-    if (( rc != 0 && rc != 24 )); then
-      umount "$MNT_DIR" 2>/dev/null || umount -l "$MNT_DIR" 2>/dev/null || true
-      exit "$rc"
-    fi
-
-    unmount_ssd || exit 1
-    as_ws_user touch "$stamp_file" 2>/dev/null || { touch "$stamp_file" && chown "${WS_UID}:${WS_GID}" "$stamp_file"; }
-  ) 9>"$LOCK_FILE"
-}
-
-open_and_watch_session() {
-  local raw_dev="$1" session_dev="$2" tune_rc=0
-  detect_and_tune_enclosure "$session_dev" --apply || tune_rc=$?
-  if (( tune_rc != 0 )); then return "$tune_rc"; fi
-
-  log "Connected: ${ENC_PRODUCT} [${ENC_VID_PID}] driver=${ENC_DRIVER} profile=${ENC_PROFILE} discards=${ENC_ALLOW_DISCARDS}"
-
-  local crypt_args=()
-  if (( ENC_ALLOW_DISCARDS == 1 )); then
-    crypt_args+=(--allow-discards)
-  fi
-  cryptsetup open "${crypt_args[@]}" --key-file "$KEY_FILE" "$session_dev" "$MAPPER_NAME" || return 1
-  dmsetup mknodes "$MAPPER_NAME" 2>/dev/null || true
-
-  local fsck_rc=0
-  e2fsck -p "$MAPPER_DEV" || fsck_rc=$?
-  if (( fsck_rc >= 4 )); then
-    log "FATAL: e2fsck returned ${fsck_rc}; manual check required."
-    notify_user "SSD Error" "Filesystem check failed (code ${fsck_rc})."
-    return 1
-  fi
-
-  pull_from_ssd || return 1
-
-  exec 3< <(exec inotifywait -m -r -q \
-    -e close_write,moved_to,moved_from,create,delete \
-    --exclude "$WATCH_EXCLUDE" \
-    --format '%e %w%f' "$LOCAL_DIR")
-  printf '%s\n' "$!" > "${RUN_DIR}/inotify.pid"
-
-  log "Watching ${LOCAL_DIR} (SSD unmounted between bursts; safe to unplug when idle)"
-  while [[ "$(readlink -f "$raw_dev" 2>/dev/null || true)" == "$session_dev" ]]; do
-    local read_rc=0
-    IFS= read -r -u 3 -t 1 _ || read_rc=$?
-    if (( read_rc > 128 )); then
-      continue
-    elif (( read_rc != 0 )); then
-      break
-    fi
-
-    local deadline=$(( SECONDS + MAX_BATCH_SEC ))
-    while (( SECONDS < deadline )) && IFS= read -r -u 3 -t "$DEBOUNCE_SEC" _; do
-      :
-    done
-    push_to_ssd "$session_dev" || break
-  done
-}
-
-do_init_ssd_internal() {
-  local target_dev="${1:?Usage: $0 init-ssd /dev/sdX_or_nvmeXn1}" key_out_dir="${2:-}"
-  mkdir -p "$RUN_DIR"
-  trap teardown_session EXIT INT TERM
-
-  modprobe dm_crypt 2>/dev/null || true
-  modprobe ext4 2>/dev/null || true
-  apply_usb_quirks "${DEFAULT_BOT_QUIRKS},${EXTRA_BOT_QUIRKS}" --persist
-  detect_and_tune_enclosure "$target_dev" --apply-no-rebind
-
-  log "Target: ${target_dev} -> ${ENC_PRODUCT} [${ENC_VID_PID}] (driver=${ENC_DRIVER}, profile=${ENC_PROFILE})"
-  if [[ "$ENC_PROFILE" == "bot-safe" && "$ENC_DRIVER" == "uas" ]]; then
-    record_dynamic_quirk "${ENC_VID_PID}:u"
-    apply_usb_quirks "${ENC_VID_PID}:u" --persist
-    log "Registered BOT (:u) quirk for ${ENC_VID_PID}. Unplug and replug the drive once, then re-run init-ssd."
-    exit 1
-  fi
-
-  read -r -p "DESTROY ALL DATA on ${target_dev} and initialize LUKS2 workspace? [y/N] " ans
-  [[ "$ans" == "y" ]] || exit 1
-
-  if [[ ! -s "$KEY_FILE" ]]; then
-    (umask 0377 && dd if=/dev/urandom of="$KEY_FILE" bs=4096 count=1 status=none)
-    log "Generated 4096-byte keyfile at ${KEY_FILE}"
-  fi
-
-  log "Step 1/3: Enter emergency recovery passphrase for LUKS2 Slot 0:"
-  cryptsetup luksFormat --type luks2 "$target_dev"
-  log "Step 2/3: Enrolling machine keyfile into LUKS2 Slot 1 (re-enter passphrase):"
-  cryptsetup luksAddKey "$target_dev" "$KEY_FILE"
-
-  local uuid crypt_args=() mkfs_args=(-q -L portable_ws -m 0)
-  uuid="$(blkid -s UUID -o value "$target_dev")"
-  LUKS_UUID="$uuid"
-  set_mapper_vars
-
-  if (( ENC_ALLOW_DISCARDS == 1 )); then
-    crypt_args+=(--allow-discards)
-  else
-    mkfs_args+=(-E nodiscard)
-  fi
-  cryptsetup open "${crypt_args[@]}" --key-file "$KEY_FILE" "$target_dev" "$MAPPER_NAME"
-  dmsetup mknodes "$MAPPER_NAME" 2>/dev/null || true
-  mkfs.ext4 "${mkfs_args[@]}" "$MAPPER_DEV"
-  tune2fs -c 0 -i 0 "$MAPPER_DEV" >/dev/null
-
-  mkdir -p "$MNT_DIR"
-  mount "$MAPPER_DEV" "$MNT_DIR"
-  touch "${MNT_DIR}/.ws-authority"
-
-  if [[ -d "$LOCAL_DIR" ]] && [[ -n "$(find "$LOCAL_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
-    log "Step 3/3: Seeding existing workspace onto SSD..."
-    build_excludes "$LOCAL_DIR"
-    rsync -rlptDH "${EXCLUDE_ARGS[@]}" "${LOCAL_DIR}/" "${MNT_DIR}/"
-  fi
-
-  unmount_ssd
-  cryptsetup close "$MAPPER_NAME"
-
-  if [[ -n "$key_out_dir" ]]; then
-    install -d -m 0700 -o "$WS_UID" -g "$WS_GID" "$key_out_dir"
-    if [[ "$(canonical_path "$KEY_FILE")" != "$(canonical_path "${key_out_dir}/portable-ws.key")" ]]; then
-      install -m 0400 -o "$WS_UID" -g "$WS_GID" "$KEY_FILE" "${key_out_dir}/portable-ws.key"
-    fi
-    printf 'LUKS_UUID="%s"\n' "$uuid" > "${key_out_dir}/config.env"
-    chown "${WS_UID}:${WS_GID}" "${key_out_dir}/config.env"
-    chmod 0600 "${key_out_dir}/config.env"
-  fi
-
-  log "Initialized SSD (LUKS_UUID=${uuid}). Run 'install' next."
-}
-
-# ==============================================================================
-# BACKEND A: NATIVE SYSTEMD + UDEV (SUDO)
-# ==============================================================================
-
-cmd_systemd_daemon() {
-  (( EUID == 0 )) || { log "daemon must run as root."; exit 1; }
-  mkdir -p "$RUN_DIR"
-  trap teardown_session EXIT INT TERM
-
-  local raw_dev="/dev/disk/by-uuid/${LUKS_UUID}" session_dev
-  [[ -b "$raw_dev" ]] || { log "Device ${LUKS_UUID} not present."; exit 1; }
-  session_dev="$(readlink -f "$raw_dev")"
-
-  teardown_session
-  open_and_watch_session "$raw_dev" "$session_dev"
-}
-
-cmd_systemd_install() {
-  if [[ ! -s "$SYS_KEY_FILE" ]]; then
-    local candidate
-    for candidate in "${CLI_KEY_FILE:-}" "$HOST_KEY_FILE" "$PWD/portable-ws.key"; do
-      if [[ -n "$candidate" && -s "$candidate" ]]; then
-        install -m 0400 -o 0 -g 0 "$candidate" "$SYS_KEY_FILE"
-        log "Imported keyfile from ${candidate} -> ${SYS_KEY_FILE}"
-        break
-      fi
-    done
-  fi
-  [[ -s "$SYS_KEY_FILE" ]] || {
-    log "Missing ${SYS_KEY_FILE} (or ${HOST_KEY_FILE}). Run 'sudo $0 init-ssd /dev/sdX' or copy portable-ws.key first."
-    exit 1
-  }
-  chmod 0400 "$SYS_KEY_FILE"
-  KEY_FILE="$SYS_KEY_FILE"
-
-  if [[ -d "$WS_HOME" && ! -s "$HOST_KEY_FILE" ]]; then
-    install -d -m 0700 -o "$WS_UID" -g "$WS_GID" "$HOST_CONFIG_DIR"
-    install -m 0400 -o "$WS_UID" -g "$WS_GID" "$SYS_KEY_FILE" "$HOST_KEY_FILE"
-  fi
-
-  if [[ -z "$LUKS_UUID" ]]; then
-    LUKS_UUID="$(find_matching_uuid "$SYS_KEY_FILE" || true)"
-  fi
-  [[ -n "$LUKS_UUID" ]] || {
-    log "Plug in the initialized SSD once (or pass LUKS_UUID=...) and re-run 'sudo $0 install'."
-    exit 1
-  }
-  set_mapper_vars
-
-  if command -v docker >/dev/null 2>&1 && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER_NAME"; then
-    docker exec "$CONTAINER_NAME" /usr/local/sbin/portable-ws _eject-internal 2>/dev/null || true
-    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    log "Removed existing Docker container '${CONTAINER_NAME}' to avoid dual-daemon conflict."
-  fi
-
-  local self
-  self="$(canonical_path "$0")"
-  if [[ "$self" != "$SYS_BIN_FILE" ]]; then
-    install -m 0755 "$self" "$SYS_BIN_FILE"
-  fi
-
-  cat <<EOF > "$SYS_ENV_FILE"
-LUKS_UUID="${LUKS_UUID}"
-WS_USER="${WS_USER}"
-WS_UID="${WS_UID}"
-WS_GID="${WS_GID}"
-WS_HOME="${WS_HOME}"
-LOCAL_DIR="${LOCAL_DIR}"
-CONFLICT_DIR="${CONFLICT_DIR}"
-BRIDGE_MODE="${BRIDGE_MODE}"
-EXTRA_BOT_QUIRKS="${EXTRA_BOT_QUIRKS}"
+build_image() {
+  local ctx
+  docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -qv rootless ||
+    die "No sudo, and no usable Docker daemon (it must be reachable and not rootless)."
+  ctx=$(mktemp -d)
+  install -m 0755 "$0" "$ctx/portable-ws"
+  log "Building $IMAGE"
+  docker build -q -t "$IMAGE" -f - "$ctx" >/dev/null <<EOF || { rm -rf "$ctx"; exit 1; }
+FROM alpine:3.25
+LABEL app=portable-ws
+RUN apk add --no-cache bash blkid coreutils cryptsetup e2fsprogs-extra findutils glib inotify-tools lsblk mount rsync setpriv umount
+COPY portable-ws $BIN
+ENTRYPOINT ["$BIN"]
 EOF
-  chmod 0644 "$SYS_ENV_FILE"
+  rm -rf "$ctx"
+}
 
-  save_and_raise_inotify_watches
-  apply_usb_quirks "${DEFAULT_BOT_QUIRKS},${EXTRA_BOT_QUIRKS}" --persist
+# The parent is mounted because the conflict buffer sits next to the mirror.
+dock() {
+  local opts=()
+  [[ ! -f $KEY ]] || opts+=(-v "$KEY:$ETC_KEY:ro") # Docker would create a missing file as a folder owned by root
+  [[ ! -d /run/user || $(findmnt -no PROPAGATION -T /run/user) == private ]] || opts+=(-v /run/user:/run/user:rslave)
+  [[ -d $LOCAL_DIR ]] || install -d -o "${OWNER%:*}" -g "${OWNER#*:}" "$LOCAL_DIR"
+  docker run --privileged --network none --init -e IN_CONTAINER=1 -e LUKS_UUID="${LUKS_UUID-}" -e OWNER="$OWNER" \
+    -e BRIDGE_MODE="${BRIDGE_MODE-}" -e LOCAL_DIR="/ws/${LOCAL_DIR##*/}" -v "${LOCAL_DIR%/*}:/ws" \
+    -v /dev:/dev "${opts[@]}" "$@"
+}
 
-  local dev_unit
-  dev_unit="$(systemd-escape -p --suffix=device "/dev/disk/by-uuid/${LUKS_UUID}")"
+install_daemon() {
+  mkdir -p "${KEY%/*}"
+  find_key || die "No keyfile. Run init-ssd, or copy the key of another machine to $KEY."
+  if [[ $BACKEND == systemd ]]; then
+    check_tools
+    if [[ -e ${OBSOLETE[0]} ]]; then
+      rm -f "${OBSOLETE[@]}"
+      modprobe uas || true
+      sleep 5
+    fi
+    LUKS_UUID=$(find_uuid) || true
+  else
+    [[ ! -e $UNIT ]] || die "systemd mode is installed here. Run 'sudo $0 uninstall' first."
+    build_image
+    LUKS_UUID=$(dock --rm "$IMAGE" _find-uuid) || true
+  fi
+  [[ $LUKS_UUID =~ ^[0-9a-fA-F-]{36}$ ]] || die "No attached SSD opens with $KEY. Plug it in and run install again."
+  remove_daemon
+  save_config
+  if [[ $BACKEND == systemd ]]; then
+    install_unit
+    sleep 2
+    systemctl is-active -q portable-ws.service || die "The daemon does not stay up: see '$0 logs'"
+  else
+    dock -d --name "$NAME" --restart unless-stopped --stop-timeout 90 "$IMAGE" daemon >/dev/null
+    sleep 2
+    [[ $(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$NAME") == "true 0" ]] ||
+      die "The daemon does not stay up: see '$0 logs'"
+  fi
+  log "Installed ($BACKEND): $LOCAL_DIR <-> SSD $LUKS_UUID"
+}
 
-  cat <<EOF > "$SERVICE_FILE"
+install_unit() {
+  [[ $0 -ef $BIN ]] || install -m 0755 "$0" "$BIN"
+  # Keeps the desktop from asking for the passphrase.
+  cat >"$RULE" <<EOF
+SUBSYSTEM=="block", ENV{ID_FS_UUID}=="$LUKS_UUID", ENV{UDISKS_IGNORE}="1"
+SUBSYSTEM=="block", ENV{DM_NAME}=="portable_ws_*", ENV{UDISKS_IGNORE}="1"
+EOF
+  # mixed: a running rsync finishes. PrivateMounts: no other program can keep the SSD busy.
+  cat >"$UNIT" <<EOF
 [Unit]
-Description=Authoritative Portable NVMe Workspace Sync
-BindsTo=${dev_unit}
-After=${dev_unit}
+Description=Portable workspace sync
+RequiresMountsFor="$LOCAL_DIR"
 
 [Service]
-Type=simple
-ExecStart=${SYS_BIN_FILE} daemon
-ExecStopPost=${SYS_BIN_FILE} stop
-Restart=no
-TimeoutStopSec=10
+ExecStart=$BIN daemon
+Restart=always
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=90
+PrivateMounts=yes
 
 [Install]
 WantedBy=multi-user.target
 EOF
+  reload_units
+  systemctl enable --now portable-ws.service
+}
 
-  cat <<EOF > "$UDEV_FILE"
-ACTION=="add|change", SUBSYSTEM=="block", ENV{ID_FS_UUID}=="${LUKS_UUID}", ENV{UDISKS_IGNORE}="1", TAG+="systemd", ENV{SYSTEMD_WANTS}+="portable-ws.service"
-ACTION=="add|change", SUBSYSTEM=="block", ENV{DM_NAME}=="portable_ws_*", ENV{UDISKS_IGNORE}="1"
-EOF
-
-  printf 'fs.inotify.max_user_watches = 524288\n' > "$SYSCTL_FILE"
-  sysctl --system >/dev/null 2>&1 || true
+reload_units() {
   systemctl daemon-reload
-  udevadm control --reload-rules
+  udevadm control --reload
   udevadm trigger --subsystem-match=block
-
-  if [[ -b "/dev/disk/by-uuid/${LUKS_UUID}" ]]; then
-    systemctl start --no-block portable-ws.service || true
-  fi
-  log "Installed [systemd mode] for user=${WS_USER} (${WS_UID}:${WS_GID}), uuid=${LUKS_UUID}."
 }
 
-stop_and_remove_systemd_units() {
-  if [[ -d "$RUN_DIR" ]]; then
-    (
-      flock -x 9 2>/dev/null || true
-      systemctl stop portable-ws.service 2>/dev/null || true
-      systemctl disable portable-ws.service 2>/dev/null || true
-      systemctl stop 'portable-ws-rebind-*' 2>/dev/null || true
-      close_all_ws_mappers
-    ) 9>"$LOCK_FILE"
+remove_daemon() {
+  if [[ $BACKEND == systemd ]]; then
+    [[ ! -e $UNIT ]] || systemctl disable --now portable-ws.service
+    close_ssd || true # after a kill
+    rm -f "$UNIT" "$RULE" "${OBSOLETE[@]}"
+    rm -rf --one-file-system "$RUN" "$WS_HOME/.local/state/portable-ws"
+    reload_units
+  fi
+  if docker inspect "$NAME" >/dev/null 2>&1; then
+    docker stop "$NAME" >/dev/null
+    docker rm "$NAME" >/dev/null
+  fi
+  [[ ! -e /dev/mapper/$MAP ]] || dock --rm "$IMAGE" _close || true # after a kill
+}
+
+uninstall() {
+  remove_daemon
+  [[ $BACKEND == docker ]] || rm -f "$BIN"
+}
+
+cleanup() {
+  local purge=n images
+  case ${1-} in
+    --purge-workspace | --all) purge=y ;;
+    --keep-workspace | -y | --yes) ;;
+    '') [[ ! -t 0 || ! -d $LOCAL_DIR ]] || read -r -p "Also delete $LOCAL_DIR and its conflict buffer? [y/N] " purge ;;
+    *) die "Usage: cleanup [--purge-workspace | --keep-workspace]" ;;
+  esac
+  uninstall
+  if [[ $purge == y && -n $(ls -A -I _ws-state "$LOCAL_DIR" 2>/dev/null) && -n $(changed -print -quit) ]]; then
+    log "KEPT $LOCAL_DIR: it has changes that are not on the SSD."
+  elif [[ $purge == y ]]; then
+    # As root: read-only folders, and folders of an interrupted pull.
+    [[ $BACKEND == systemd ]] || dock --rm --entrypoint rm "$IMAGE" -rf "/ws/${LOCAL_DIR##*/}" \
+      "/ws/${CONFLICT_DIR##*/}" "/ws/${CONFLICT_DIR##*/}.new" 2>/dev/null || true
+    rm -rf "$LOCAL_DIR" "$CONFLICT_DIR" "$CONFLICT_DIR.new"
+  fi
+  rm -rf "$STATE" "$KEY" "$CONF" "$WS_HOME/.config/portable-ws"
+  images=$(docker images -q --filter label=app=portable-ws 2>/dev/null) || true
+  # shellcheck disable=SC2086
+  docker image rm -f "$IMAGE" $images >/dev/null 2>&1 || true
+  log "Cleanup done. Only log entries and Docker's build cache remain. The recovery passphrase still opens the SSD."
+}
+
+status() {
+  local dev driver
+  dev=$(readlink -m "${1:-$RAW}")
+  echo "Backend:     $BACKEND"
+  echo "SSD UUID:    ${LUKS_UUID:-not configured}"
+  echo "Workspace:   $LOCAL_DIR"
+  if [[ $BACKEND == systemd ]]; then
+    echo "Daemon:      $(systemctl is-active portable-ws.service)" || true
   else
-    systemctl stop portable-ws.service 2>/dev/null || true
-    systemctl disable portable-ws.service 2>/dev/null || true
-    systemctl stop 'portable-ws-rebind-*' 2>/dev/null || true
-    close_all_ws_mappers
+    echo "Daemon:      $(docker inspect -f '{{.State.Status}}' "$NAME" 2>/dev/null || echo 'not installed')"
   fi
-  rm -rf "$RUN_DIR"
-
-  rm -f "$SERVICE_FILE" "/etc/systemd/system/multi-user.target.wants/portable-ws.service" \
-        "$UDEV_FILE" "$MODPROBE_CONF" "$TMPFILES_CONF" "$SYSCTL_FILE" "$SYS_ENV_FILE"
-
-  restore_usb_port_defaults
-  strip_ws_usb_quirks
-  restore_inotify_watches
-  sysctl --system >/dev/null 2>&1 || true
-
-  if [[ -d /run/systemd/system ]]; then
-    systemctl daemon-reload 2>/dev/null || true
-    systemctl reset-failed portable-ws.service 2>/dev/null || true
-  fi
-  if command -v udevadm >/dev/null 2>&1; then
-    udevadm control --reload-rules 2>/dev/null || true
-    udevadm trigger --action=change --subsystem-match=block 2>/dev/null || true
-  fi
-}
-
-cmd_systemd_uninstall() {
-  (( EUID == 0 )) || { log "Run with sudo to uninstall systemd mode."; exit 1; }
-  stop_and_remove_systemd_units
-  rm -f "$SYS_BIN_FILE"
-  log "Uninstalled systemd daemon and rules (workspace and keyfiles preserved)."
-}
-
-# ==============================================================================
-# BACKEND B: ZERO-SUDO PRIVILEGED DOCKER
-# ==============================================================================
-
-docker_is_usable() {
-  command -v docker >/dev/null 2>&1 || return 1
-  local sec
-  sec="$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" || return 1
-  [[ "$sec" != *rootless* ]]
-}
-
-ensure_docker() {
-  command -v docker >/dev/null 2>&1 || { log "FATAL: Neither sudo nor docker CLI available."; exit 1; }
-  local sec
-  sec="$(docker info --format '{{.SecurityOptions}}' 2>/dev/null)" || {
-    log "FATAL: Cannot reach docker daemon. Run with sudo (for systemd mode) or join the 'docker' group."
-    exit 1
-  }
-  if [[ "$sec" == *rootless* ]]; then
-    log "FATAL: Rootless Docker cannot access host dm-crypt (/dev/mapper/control) or block mounts."
-    exit 1
-  fi
-}
-
-ensure_image() {
-  local self tmp_ctx pull_flag=()
-  self="$(canonical_path "$0")"
-  tmp_ctx="$(mktemp -d)"
-  cp "$self" "${tmp_ctx}/portable-ws"
-  chmod 0755 "${tmp_ctx}/portable-ws"
-
-  cat <<'EOF' > "${tmp_ctx}/Dockerfile"
-FROM alpine:latest
-RUN apk add --no-cache \
-      bash tini kmod cryptsetup device-mapper \
-      e2fsprogs e2fsprogs-extra util-linux blkid coreutils findutils \
-      inotify-tools rsync su-exec libnotify && \
-    (apk add --no-cache util-linux-misc 2>/dev/null || true)
-COPY portable-ws /usr/local/sbin/portable-ws
-ENTRYPOINT ["/sbin/tini", "--", "/usr/local/sbin/portable-ws"]
-EOF
-
-  if docker image inspect alpine:latest >/dev/null 2>&1; then
-    pull_flag=(--pull=false)
-  fi
-  log "Building/verifying local image ${DOCKER_IMAGE}..."
-  docker build -q "${pull_flag[@]}" -t "$DOCKER_IMAGE" "$tmp_ctx" >/dev/null
-  rm -rf "$tmp_ctx"
-}
-
-compute_host_paths() {
-  LOCAL_DIR="$(canonical_path "$LOCAL_DIR")"
-  [[ "$LOCAL_DIR" != "/" ]] || { log "FATAL: LOCAL_DIR cannot be /"; exit 1; }
-  HOST_BASE_DIR="$(dirname "$LOCAL_DIR")"
-  WS_REL_NAME="$(basename "$LOCAL_DIR")"
-  CONFLICT_DIR="${CLI_CONFLICT_DIR:-${HOST_BASE_DIR}/.${WS_REL_NAME}.conflict}"
-}
-
-prepare_host_paths() {
-  mkdir -p "$LOCAL_DIR" "$HOST_CONFIG_DIR"
-  chmod 0700 "$HOST_CONFIG_DIR"
-  compute_host_paths
-}
-
-cmd_docker_init_ssd() {
-  local target_dev="${1:?Usage: $0 init-ssd /dev/sdX_or_nvmeXn1}"
-  prepare_host_paths
-
-  if [[ ! -s "$HOST_KEY_FILE" ]]; then
-    (umask 0377 && dd if=/dev/urandom of="$HOST_KEY_FILE" bs=4096 count=1 status=none)
-    log "Generated 4096-byte keyfile at ${HOST_KEY_FILE}"
-  fi
-  chmod 0400 "$HOST_KEY_FILE"
-  ensure_image
-
-  docker run --rm -it \
-    --privileged \
-    --ipc=host \
-    -e IN_CONTAINER=1 \
-    -e WS_UID="${WS_UID}" \
-    -e WS_GID="${WS_GID}" \
-    -e LOCAL_DIR="/ws-base/${WS_REL_NAME}" \
-    -e BRIDGE_MODE="${BRIDGE_MODE}" \
-    -e EXTRA_BOT_QUIRKS="${EXTRA_BOT_QUIRKS}" \
-    -v /dev:/dev \
-    -v /run/udev:/run/udev:ro \
-    -v /lib/modules:/lib/modules:ro \
-    -v "${HOST_KEY_FILE}:/etc/portable-ws.key:ro" \
-    -v "${HOST_CONFIG_DIR}:/ws-config" \
-    -v "${HOST_BASE_DIR}:/ws-base" \
-    "$DOCKER_IMAGE" _container-init "$target_dev"
-}
-
-cmd_docker_install() {
-  if has_systemd_artifacts && [[ "$RUNTIME_MODE" != "docker" ]]; then
-    log "FATAL: Native systemd installation (${SERVICE_FILE}) is already present on this host."
-    log "Use 'sudo $0 install' to update systemd mode, or 'sudo $0 cleanup' before switching to Docker mode."
-    exit 1
-  fi
-
-  prepare_host_paths
-  if [[ ! -s "$HOST_KEY_FILE" && -s "$PWD/portable-ws.key" ]]; then
-    install -m 0400 "$PWD/portable-ws.key" "$HOST_KEY_FILE"
-  fi
-  [[ -s "$HOST_KEY_FILE" ]] || {
-    log "Missing ${HOST_KEY_FILE}. Run '$0 init-ssd /dev/sdX' or copy portable-ws.key from another host."
-    exit 1
-  }
-  chmod 0400 "$HOST_KEY_FILE"
-  ensure_image
-
-  if [[ -z "$LUKS_UUID" ]]; then
-    log "Auto-detecting connected SSD matching ${HOST_KEY_FILE}..."
-    LUKS_UUID="$(docker run --rm --privileged -e IN_CONTAINER=1 -e WS_UID="${WS_UID}" -e WS_GID="${WS_GID}" \
-      -v /dev:/dev -v "${HOST_KEY_FILE}:/etc/portable-ws.key:ro" \
-      "$DOCKER_IMAGE" _find-uuid || true)"
-  fi
-  [[ -n "$LUKS_UUID" ]] || {
-    log "Plug in the initialized SSD once (or pass LUKS_UUID=...) and re-run '$0 install'."
-    exit 1
-  }
-  set_mapper_vars
-
-  cat <<EOF > "$HOST_ENV_FILE"
-LUKS_UUID="${LUKS_UUID}"
-LOCAL_DIR="${LOCAL_DIR}"
-BRIDGE_MODE="${BRIDGE_MODE}"
-EXTRA_BOT_QUIRKS="${EXTRA_BOT_QUIRKS}"
-EOF
-  chmod 0600 "$HOST_ENV_FILE"
-
-  local dbus_args=()
-  if [[ -d "/run/user/${WS_UID}" ]]; then
-    dbus_args=(-v "/run/user/${WS_UID}:/run/user/${WS_UID}")
-  fi
-
-  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  docker run -d \
-    --name "$CONTAINER_NAME" \
-    --restart unless-stopped \
-    --privileged \
-    --ipc=host \
-    -e IN_CONTAINER=1 \
-    -e LUKS_UUID="${LUKS_UUID}" \
-    -e WS_UID="${WS_UID}" \
-    -e WS_GID="${WS_GID}" \
-    -e LOCAL_DIR="/ws-base/${WS_REL_NAME}" \
-    -e CONFLICT_DIR="/ws-base/.${WS_REL_NAME}.conflict" \
-    -e STATE_DIR="/ws-config/state" \
-    -e BRIDGE_MODE="${BRIDGE_MODE}" \
-    -e EXTRA_BOT_QUIRKS="${EXTRA_BOT_QUIRKS}" \
-    -v /dev:/dev \
-    -v /run/udev:/run/udev:ro \
-    -v /lib/modules:/lib/modules:ro \
-    -v "${HOST_KEY_FILE}:/etc/portable-ws.key:ro" \
-    -v "${HOST_CONFIG_DIR}:/ws-config" \
-    -v "${HOST_BASE_DIR}:/ws-base" \
-    "${dbus_args[@]}" \
-    "$DOCKER_IMAGE" _supervisor >/dev/null
-
-  log "Installed [docker mode]: container '${CONTAINER_NAME}' active (--restart=unless-stopped)."
-  log "Workspace: ${LOCAL_DIR} | Conflict buffer: ${HOST_BASE_DIR}/.${WS_REL_NAME}.conflict"
-}
-
-cmd_container_supervisor() {
-  mkdir -p "$RUN_DIR"
-  trap teardown_session EXIT INT TERM
-
-  modprobe dm_crypt 2>/dev/null || true
-  modprobe ext4 2>/dev/null || true
-  apply_usb_quirks "${DEFAULT_BOT_QUIRKS},${EXTRA_BOT_QUIRKS}"
-  save_and_raise_inotify_watches
-
-  teardown_session
-  local raw_dev="/dev/disk/by-uuid/${LUKS_UUID}"
-  log "Docker supervisor armed for LUKS_UUID=${LUKS_UUID}"
-
-  while true; do
-    if [[ ! -b "$raw_dev" ]]; then
-      rm -f "${RUN_DIR}/ejected-dev" "${RUN_DIR}"/rebind-*
-      mkdir -p /dev/disk/by-uuid
-      inotifywait -q -t 2 -e create,moved_to /dev/disk/by-uuid >/dev/null 2>&1 || true
-      continue
-    fi
-
-    local cur_dev
-    cur_dev="$(readlink -f "$raw_dev" 2>/dev/null || true)"
-    if [[ -z "$cur_dev" || ! -b "$cur_dev" ]]; then
-      sleep 0.2
-      continue
-    fi
-
-    if [[ -f "${RUN_DIR}/ejected-dev" ]] && [[ "$(cat "${RUN_DIR}/ejected-dev" 2>/dev/null)" == "$cur_dev" ]]; then
-      inotifywait -q -t 2 -e delete,moved_from /dev/disk/by-uuid >/dev/null 2>&1 || sleep 1
-      continue
-    fi
-    rm -f "${RUN_DIR}/ejected-dev"
-
-    local rc=0
-    open_and_watch_session "$raw_dev" "$cur_dev" || rc=$?
-    teardown_session
-    if (( rc == 2 )); then
-      sleep 1.5
-    else
-      sleep 0.5
-    fi
-  done
-}
-
-# ==============================================================================
-# ZERO-TRACE CLEANUP ENGINE (SYSTEMD + DOCKER)
-# ==============================================================================
-
-clean_workspace_dirs() {
-  local do_purge="${1:-0}"
-
-  if [[ -d "$CONFLICT_DIR" ]] && is_safe_removable_dir "$CONFLICT_DIR"; then
-    if (( do_purge == 1 )); then
-      rm -rf "$CONFLICT_DIR"
-    elif [[ -z "$(find "$CONFLICT_DIR" -mindepth 1 -not -type d -print -quit 2>/dev/null)" ]]; then
-      rm -rf "$CONFLICT_DIR"
-    fi
-  fi
-
-  if [[ -d "$LOCAL_DIR" ]] && is_safe_removable_dir "$LOCAL_DIR"; then
-    if (( do_purge == 1 )); then
-      rm -rf "$LOCAL_DIR"
-    elif [[ -z "$(find "$LOCAL_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
-      rmdir "$LOCAL_DIR" 2>/dev/null || true
-    fi
-  fi
-}
-
-prune_user_config_and_state() {
-  if [[ -n "${HOST_CONFIG_DIR:-}" && -d "$HOST_CONFIG_DIR" ]] && is_safe_removable_dir "$HOST_CONFIG_DIR"; then
-    rm -rf "$HOST_CONFIG_DIR" 2>/dev/null || true
-  fi
-  if [[ -n "${STATE_DIR:-}" && -d "$STATE_DIR" ]] && is_safe_removable_dir "$STATE_DIR"; then
-    rm -rf "$STATE_DIR" 2>/dev/null || true
-  fi
-  if [[ -n "${WS_HOME:-}" && -d "$WS_HOME" ]]; then
-    rmdir "${WS_HOME}/.local/state" "${WS_HOME}/.local" "${WS_HOME}/.config" 2>/dev/null || true
-  fi
-}
-
-cmd_container_cleanup() {
-  local do_purge="${1:-0}"
-  close_all_ws_mappers
-  restore_usb_port_defaults
-  strip_ws_usb_quirks
-  restore_inotify_watches
-  clean_workspace_dirs "$do_purge"
-
-  if [[ -d /ws-config ]]; then
-    find /ws-config -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-  fi
-}
-
-cleanup_docker_artifacts() {
-  local do_purge="${1:-0}" run_priv_helper="${2:-1}"
-  docker_is_usable || return 0
-
-  local c_exists=0 c_running="false" c_img="" helper_img="" self
-  self="$(canonical_path "$0")"
-
-  if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER_NAME"; then
-    c_exists=1
-    c_running="$(docker inspect -f '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo false)"
-    c_img="$(docker inspect -f '{{.Image}}' "$CONTAINER_NAME" 2>/dev/null || true)"
-  fi
-
-  if [[ "$c_running" == "true" ]]; then
-    docker exec "$CONTAINER_NAME" /usr/local/sbin/portable-ws _eject-internal 2>/dev/null || true
-    docker stop -t 10 "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  fi
-  if (( c_exists == 1 )); then
-    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-  fi
-
-  if (( run_priv_helper == 1 )); then
-    if docker image inspect "$DOCKER_IMAGE" >/dev/null 2>&1; then
-      helper_img="$DOCKER_IMAGE"
-    elif [[ -n "$c_img" ]] && docker image inspect "$c_img" >/dev/null 2>&1; then
-      helper_img="$c_img"
-    elif compgen -G "/dev/mapper/portable_ws*" >/dev/null 2>&1; then
-      ensure_image
-      helper_img="$DOCKER_IMAGE"
-    fi
-
-    if [[ -n "$helper_img" ]]; then
-      compute_host_paths
-      local vols=(-v /dev:/dev -v /run/udev:/run/udev:ro -v "${self}:/usr/local/sbin/portable-ws:ro")
-      if [[ -d "$HOST_CONFIG_DIR" ]]; then
-        vols+=(-v "${HOST_CONFIG_DIR}:/ws-config")
-      fi
-      if [[ -d "$HOST_BASE_DIR" ]]; then
-        vols+=(-v "${HOST_BASE_DIR}:/ws-base")
-      fi
-      docker run --rm \
-        --privileged \
-        --ipc=host \
-        -e IN_CONTAINER=1 \
-        -e LUKS_UUID="${LUKS_UUID}" \
-        -e WS_UID="${WS_UID}" \
-        -e WS_GID="${WS_GID}" \
-        -e LOCAL_DIR="/ws-base/${WS_REL_NAME}" \
-        -e CONFLICT_DIR="/ws-base/.${WS_REL_NAME}.conflict" \
-        -e STATE_DIR="/ws-config/state" \
-        -e EXTRA_BOT_QUIRKS="${EXTRA_BOT_QUIRKS}" \
-        "${vols[@]}" \
-        "$helper_img" _container-cleanup "$do_purge" || true
-    fi
-  fi
-
-  docker image rm -f "$DOCKER_IMAGE" >/dev/null 2>&1 || true
-  if [[ -n "$c_img" ]]; then
-    docker image rm "$c_img" >/dev/null 2>&1 || true
-  fi
-}
-
-cmd_cleanup() {
-  local purge_mode="prompt" do_purge=0 arg
-  for arg in "$@"; do
-    case "$arg" in
-      --purge-workspace|--all) purge_mode="purge" ;;
-      --keep-workspace|-y|--yes) purge_mode="keep" ;;
-      *)
-        log "Usage: [sudo] $0 cleanup [--purge-workspace | --keep-workspace]"
-        exit 1
-        ;;
-    esac
-  done
-
-  if (( EUID != 0 )) && has_systemd_artifacts; then
-    log "FATAL: System-level (systemd/udev) installation artifacts detected on this host."
-    log "Run 'sudo $0 cleanup' so /etc, systemd, udev, and ${SYS_BIN_FILE} can be removed cleanly."
-    exit 1
-  fi
-
-  compute_host_paths
-
-  if [[ "$purge_mode" == "purge" ]]; then
-    do_purge=1
-  elif [[ "$purge_mode" == "prompt" && -t 0 ]]; then
-    local has_ws_data=0
-    if [[ -d "$LOCAL_DIR" && -n "$(find "$LOCAL_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
-      has_ws_data=1
-    elif [[ -d "$CONFLICT_DIR" && -n "$(find "$CONFLICT_DIR" -mindepth 1 -not -type d -print -quit 2>/dev/null)" ]]; then
-      has_ws_data=1
-    fi
-    if (( has_ws_data == 1 )); then
-      local ans=""
-      read -r -p "Also delete local workspace mirror '${LOCAL_DIR}' (and any conflict buffer)? [y/N] " ans
-      if [[ "${ans,,}" == "y" || "${ans,,}" == "yes" ]]; then
-        do_purge=1
-      fi
-    fi
-  fi
-
-  if (( EUID == 0 )); then
-    # Root sweeps systemd/udev/kernel directly AND cleans any Docker container/image if present
-    cleanup_docker_artifacts "$do_purge" 0
-    stop_and_remove_systemd_units
-    rm -f "$SYS_KEY_FILE"
-    prune_user_config_and_state
-    clean_workspace_dirs "$do_purge"
-    rm -f "$SYS_BIN_FILE"
+  if [[ -b $dev ]]; then
+    driver=$(readlink "$(usb_interface "$dev")/driver") || driver='not USB'
+    echo "SSD:         $dev, $(lsblk -dno MODEL "$dev"), driver ${driver##*/}"
   else
-    # Zero-sudo sweeps Docker container, image, host kernel state, and user directories
-    cleanup_docker_artifacts "$do_purge" 1
-    prune_user_config_and_state
-    clean_workspace_dirs "$do_purge"
-
-    # Fallback if an earlier image had already been removed but root-owned container files remained
-    if [[ -d "$HOST_CONFIG_DIR" ]] || { (( do_purge == 1 )) && [[ -d "$LOCAL_DIR" || -d "$CONFLICT_DIR" ]]; }; then
-      if docker_is_usable; then
-        ensure_image
-        cleanup_docker_artifacts "$do_purge" 1
-        prune_user_config_and_state
-        clean_workspace_dirs "$do_purge"
-      fi
-    fi
+    echo "SSD:         not attached"
   fi
-
-  if [[ -d "$LOCAL_DIR" ]]; then
-    log "Cleanup complete. Zero install artifacts remain (preserved non-empty workspace at ${LOCAL_DIR})."
-  else
-    log "Cleanup complete. Zero install or workspace artifacts remain on this machine."
-  fi
-}
-
-# ==============================================================================
-# UNIFIED CLI DISPATCHERS
-# ==============================================================================
-
-cmd_init_ssd() {
-  local target_dev="${1:?Usage: $0 init-ssd /dev/sdX_or_nvmeXn1}" backend
-  backend="$(resolve_install_backend)"
-  if [[ "$backend" == "systemd" ]]; then
-    KEY_FILE="$SYS_KEY_FILE"
-    do_init_ssd_internal "$target_dev" "$HOST_CONFIG_DIR"
-  else
-    cmd_docker_init_ssd "$target_dev"
-  fi
-}
-
-cmd_install() {
-  local backend
-  backend="$(resolve_install_backend)"
-  if [[ "$backend" == "systemd" ]]; then
-    cmd_systemd_install
-  else
-    cmd_docker_install
-  fi
-}
-
-cmd_probe() {
-  local target="${1:-/dev/disk/by-uuid/${LUKS_UUID}}"
-  if [[ -n "$target" && -e "$target" ]]; then
-    detect_and_tune_enclosure "$target" --probe
-    printf 'Active Backend:  %s\n' "$(detect_active_backend)"
-    printf 'Device:          %s\n' "$(readlink -f "$target")"
-    printf 'Product:         %s\n' "$ENC_PRODUCT"
-    printf 'Transport / ID:  %s (%s)\n' "$ENC_TRANSPORT" "$ENC_VID_PID"
-    printf 'Active Driver:   %s\n' "$ENC_DRIVER"
-    printf 'Selected Tier:   %s (BRIDGE_MODE=%s)\n' "$ENC_PROFILE" "$BRIDGE_MODE"
-    printf 'LUKS Discards:   %s\n' "$( (( ENC_ALLOW_DISCARDS == 1 )) && echo enabled || echo disabled )"
-    if [[ -n "$ENC_SYS_BLOCK" ]]; then
-      printf 'Max Sectors KiB: %s\n' "$(cat "${ENC_SYS_BLOCK}/queue/max_sectors_kb" 2>/dev/null || echo n/a)"
-      printf 'Discard Max B:   %s\n' "$(cat "${ENC_SYS_BLOCK}/queue/discard_max_bytes" 2>/dev/null || echo n/a)"
-    fi
-  elif [[ "$IN_CONTAINER" != "1" ]] && [[ "$(detect_active_backend)" == "docker" ]]; then
-    docker exec "$CONTAINER_NAME" /usr/local/sbin/portable-ws probe "$target"
-  else
-    log "Device not connected (${target}). Plug in the SSD or pass /dev/sdX."
-    exit 1
-  fi
-}
-
-cmd_eject() {
-  local backend
-  backend="$(detect_active_backend)"
-  if [[ "$backend" == "docker" ]]; then
-    ensure_docker
-    docker exec "$CONTAINER_NAME" /usr/local/sbin/portable-ws _eject-internal
-  elif [[ "$backend" == "systemd" ]] || (( EUID == 0 )); then
-    (( EUID == 0 )) || { log "Run 'sudo $0 eject' on systemd hosts."; exit 1; }
-    mkdir -p "$RUN_DIR"
-    (
-      flock -x 9
-      systemctl stop portable-ws.service 2>/dev/null || true
-      close_all_ws_mappers
-      log "Flushed, unmounted, and locked [systemd]. Safe to unplug."
-    ) 9>"$LOCK_FILE"
-  else
-    log "portable-ws is not installed on this host."
-    exit 1
-  fi
-}
-
-cmd_eject_internal() {
-  mkdir -p "$RUN_DIR"
-  (
-    flock -x 9
-    local cur_dev=""
-    if [[ -n "${LUKS_UUID:-}" ]]; then
-      cur_dev="$(readlink -f "/dev/disk/by-uuid/${LUKS_UUID}" 2>/dev/null || true)"
-    fi
-    if [[ -n "$cur_dev" ]]; then
-      printf '%s\n' "$cur_dev" > "${RUN_DIR}/ejected-dev"
-    fi
-    close_all_ws_mappers
-    log "Flushed, unmounted, and locked [docker]. Safe to unplug."
-  ) 9>"$LOCK_FILE"
-}
-
-cmd_logs() {
-  local backend
-  backend="$(detect_active_backend)"
-  if [[ "$backend" == "docker" ]]; then
-    docker logs -f "$CONTAINER_NAME"
-  elif [[ "$backend" == "systemd" ]]; then
-    journalctl -u portable-ws.service -f
-  else
-    log "portable-ws is not installed on this host."
-    exit 1
-  fi
-}
-
-cmd_status() {
-  local backend raw_dev="/dev/disk/by-uuid/${LUKS_UUID}"
-  backend="$(detect_active_backend)"
-  printf 'Host Backend:    %s\n' "$backend"
-  printf 'Configured UUID: %s\n' "${LUKS_UUID:-unset}"
-  printf 'Workspace Dir:   %s\n' "$LOCAL_DIR"
-  printf 'SSD Attached:    %s\n' "$( [[ -n "$LUKS_UUID" && -b "$raw_dev" ]] && readlink -f "$raw_dev" || echo no )"
-  printf 'LUKS Unlocked:   %s\n' "$( compgen -G "/dev/mapper/portable_ws*" >/dev/null 2>&1 && echo "yes ($(compgen -G "/dev/mapper/portable_ws*" | tr '\n' ' '))" || echo no )"
-  if [[ "$backend" == "docker" ]]; then
-    docker ps -a --filter "name=^/${CONTAINER_NAME}$" --format 'Container State: {{.Status}} ({{.Names}})'
-  elif [[ "$backend" == "systemd" ]]; then
-    printf 'Systemd Unit:    %s\n' "$(systemctl is-active portable-ws.service 2>/dev/null || echo inactive)"
-  fi
-}
-
-cmd_uninstall() {
-  local backend
-  backend="$(detect_active_backend)"
-  if [[ "$backend" == "docker" ]]; then
-    ensure_docker
-    if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
-      docker exec "$CONTAINER_NAME" /usr/local/sbin/portable-ws _eject-internal 2>/dev/null || true
-    fi
-    docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    log "Removed Docker daemon container '${CONTAINER_NAME}' (workspace, image, and keyfiles preserved)."
-  elif [[ "$backend" == "systemd" ]]; then
-    cmd_systemd_uninstall
-  else
-    log "portable-ws is not installed on this host."
-  fi
+  echo "Last sync:   $(stat -c %y "$STATE/stamp" 2>/dev/null || echo never)"
+  echo "Unconfirmed: $(if stamp_usable; then changed -print | wc -l; else echo unknown; fi)"
 }
 
 main() {
   init_context
-
-  case "${1:-}" in
-    init-ssd)           shift; cmd_init_ssd "$@" ;;
-    install)            cmd_install ;;
-    cleanup)            shift; cmd_cleanup "$@" ;;
-    uninstall)          cmd_uninstall ;;
-    probe)              shift; cmd_probe "$@" ;;
-    status)             cmd_status ;;
-    eject)              cmd_eject ;;
-    logs)               cmd_logs ;;
-    daemon)             cmd_systemd_daemon ;;
-    stop)               if (( EUID == 0 )); then close_all_ws_mappers; fi ;;
-    _supervisor)        cmd_container_supervisor ;;
-    _container-init)    shift; do_init_ssd_internal "$1" "/ws-config" ;;
-    _container-cleanup) shift; cmd_container_cleanup "$@" ;;
-    _find-uuid)         find_matching_uuid "$SYS_KEY_FILE" ;;
-    _eject-internal)    cmd_eject_internal ;;
-    *)
-      echo "Usage: [sudo] $0 {init-ssd /dev/sdX | install | status | probe [/dev/sdX] | eject | logs | uninstall | cleanup [--purge-workspace|--keep-workspace]}" >&2
-      exit 1
+  case ${1-} in
+    init-ssd | install | eject | uninstall | cleanup) need_root ;;
+  esac
+  case ${1-} in
+    init-ssd) init_ssd "${2-}" ;;
+    install) install_daemon ;;
+    status | probe) status "${2-}" ;;
+    eject) if [[ $BACKEND == docker ]]; then docker exec "$NAME" "$BIN" _eject; else eject; fi ;;
+    logs) if [[ $BACKEND == docker ]]; then docker logs -f "$NAME"; else journalctl -fu portable-ws.service; fi ;;
+    uninstall)
+      uninstall
+      log "Uninstalled. Workspace, key and config are kept."
       ;;
+    cleanup) cleanup "${2-}" ;;
+    daemon) daemon ;;
+    _eject) eject ;;
+    _format) format_ssd "$2" ;;
+    _find-uuid) find_uuid ;;
+    _close) close_ssd ;;
+    *) die "Usage: [sudo] $0 {init-ssd /dev/sdX | install | status | eject | logs | uninstall | cleanup [--purge-workspace|--keep-workspace]}" ;;
   esac
 }
 
 main "$@"
+exit

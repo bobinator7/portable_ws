@@ -2,22 +2,14 @@
 
 An encrypted USB SSD holds the one authoritative copy of a folder, the workspace. Every Linux machine you work on keeps its own copy of that folder, the mirror, and a background program keeps the two equal: plug the SSD in and the mirror is updated; save a file in the mirror and the SSD gets it seconds later. You can unplug at any moment and keep everything that reached the SSD.
 
-`portable_ws_v2` is the program. `portable_ws_initial` is v1, kept for the upgrade test, which expects it at `../portable_ws`.
-
-## If you used v1 with sudo
-
-v1's `sudo portable_ws install` writes a setting that is too long for the kernel. After the next reboot **no USB disk works on that machine**. Installing v2 repairs it. If you cannot do that yet:
-
-    sudo rm -f /etc/modprobe.d/99-portable-ws-bridges.conf
-
 ## One round trip
 
 Two machines, A and B. `tests/test_core` runs this scenario.
 
 On A, once, with the SSD plugged in (find its name with `lsblk`):
 
-    sudo ./portable_ws_v2 init-ssd /dev/sdX   # ERASES the SSD, asks for a recovery passphrase, copies ~/workspace onto it
-    sudo ./portable_ws_v2 install             # starts the background program
+    sudo ./portable_ws init-ssd /dev/sdX   # ERASES the SSD, asks for a recovery passphrase, copies ~/workspace onto it
+    sudo ./portable_ws install             # starts the background program
 
 Copy A's key, `/etc/portable-ws.key`, to the same path on B. Plug the SSD into B and run the same `install` there.
 
@@ -105,7 +97,7 @@ After each complete sync the program touches `_ws-state/stamp`. `status` reports
 |---|---|---|
 | You need | `sudo`, packages `cryptsetup e2fsprogs rsync inotify-tools` | membership in the `docker` group, a Docker daemon that is not rootless |
 | Runs as | service `portable-ws.service` | privileged container `portable-ws-<user>`, built from Alpine with the same script |
-| You type | `sudo portable-ws …` | `./portable_ws_v2 …`, without `sudo` |
+| You type | `sudo portable-ws …` | `./portable_ws …`, without `sudo` |
 | Key | `/etc/portable-ws.key` | `~/.config/portable-ws/portable-ws.key` |
 
 The mode is chosen on every call: systemd if the service is installed, or if you run as root on a systemd machine; Docker otherwise.
@@ -115,7 +107,7 @@ The mode is chosen on every call: systemd if the service is installed, or if you
 | Command | Does |
 |---|---|
 | `init-ssd /dev/sdX` | erases the disk; creates the key file unless one is found; asks for the recovery passphrase; creates ext4; copies the mirror onto it |
-| `install` | finds the key and the SSD, saves the settings, starts the background program, removes v1's files. Run it again to change a setting |
+| `install` | finds the key and the SSD, saves the settings, starts the background program. Run it again to change a setting |
 | `status [/dev/sdX]` | mode, SSD UUID, workspace, program state, SSD device and USB driver, time of the last sync, Unconfirmed count |
 | `eject` | step 6 |
 | `logs` | follows the log |
@@ -128,7 +120,7 @@ The mode is chosen on every call: systemd if the service is installed, or if you
 
 ## Settings
 
-Give them as variables to `init-ssd` or `install`, for example `sudo LOCAL_DIR=/data/ws ./portable_ws_v2 install`. `install` saves them in `/etc/default/portable-ws` (systemd) or `~/.config/portable-ws/config.env` (Docker).
+Give them as variables to `init-ssd` or `install`, for example `sudo LOCAL_DIR=/data/ws ./portable_ws install`. `install` saves them in `/etc/default/portable-ws` (systemd) or `~/.config/portable-ws/config.env` (Docker).
 
 | Variable | Meaning |
 |---|---|
@@ -181,7 +173,7 @@ Keep rules to letters, digits and `. _ - * ? / @ % = , : ~`. Other rules work, b
 
 ## Where it is in the code
 
-| Step | Functions in `portable_ws_v2` |
+| Step | Functions in `portable_ws` |
 |---|---|
 | 2 mount, copy, unmount | `mount_ssd`, `mirror`, `unmount_ssd` |
 | 3 push or pull | `token`, `save_token`, `known`, `reconcile`, `push` |
