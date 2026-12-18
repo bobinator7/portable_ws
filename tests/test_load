@@ -4,7 +4,7 @@
 ./vm reset A; ./vm disk ssd 3G; deploy A
 u A 'mkdir -p workspace; cd workspace; echo s > seed; printf "/data/raw/\nsim/*.vcd\nnode_modules/\nrun_?/tmp/\n" > .wsignore'; init_install A uas; sleep 5
 W=/home/dev/workspace
-full() { r A "M=\$(ls /dev/mapper/portable_ws_*); mkdir -p /mnt/l; until mount -o ro,noload \$M /mnt/l 2>/dev/null; do sleep 0.3; done; rsync -rlptHni --modify-window=-1 --delete --exclude=/_ws-state --exclude=/.ws-authority --exclude=/lost+found --exclude-from=$W/.wsignore $W/ /mnt/l/ | head -5; umount /mnt/l"; }
+full() { r A "M=\$(ls /dev/mapper/portable_ws_*); mkdir -p /mnt/l; until mount -o ro,noload \$M /mnt/l 2>/dev/null; do sleep 0.3; done; rsync -rlptHni --modify-window=-1 --delete --exclude=/_ws-state --exclude=/.ws-authority --exclude=/.ws-key --exclude=/lost+found --exclude-from=$W/.wsignore $W/ /mnt/l/ | head -5; umount /mnt/l"; }
 same() { local d; d=$(full); ok "$1: SSD equals mirror" "[[ -z \$(cat <<'X'
 $d
 X

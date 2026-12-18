@@ -1,4 +1,4 @@
-# Tests for portable_ws_v2
+# Tests for portable_ws
 
 The script is tested in two QEMU virtual machines with an emulated USB SSD. QEMU runs without root inside a container, so nothing touches the disks or USB devices of your computer.
 
@@ -14,7 +14,7 @@ You need Docker, `/dev/kvm`, an x86_64 computer and about 5 GB of free disk spac
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `V2` | script under test (path from this folder) | `../portable_ws_v2` |
+| `V2` | script under test (path from this folder) | `../portable_ws` |
 | `SIM_DIR` | disk images, logs | `~/.cache/portable-ws-sim` |
 | `KVER` | kernel for the guests | the host's |
 | `MIRROR` | Ubuntu mirror for `prepare` | `http://archive.ubuntu.com` |

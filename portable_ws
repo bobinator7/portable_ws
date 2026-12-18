@@ -208,7 +208,7 @@ mirror() {
   shift 2
   [[ -f $ignore ]] || ignore=$LOCAL_DIR/.wsignore
   [[ -f $ignore ]] || ignore=/dev/null
-  rsync -rlptH --modify-window=-1 --filter='-s .~tmp~' --filter='R .~tmp~' --exclude=/.ws-authority \
+  rsync -rlptH --modify-window=-1 --filter='-s .~tmp~' --filter='R .~tmp~' --exclude=/.ws-authority --exclude=/.ws-key \
     --exclude=/_ws-state --exclude=/lost+found --include=/.wsignore --exclude-from=- "$@" "$from/" "$to/" <"$ignore"
 }
 
@@ -246,6 +246,8 @@ pull() {
 push() {
   local rc=0 delete=("${retry[@]:---delete-after}")
   mount_ssd rw && save_token "$(token) $BOOT" || return 1
+  # Inside the encrypted filesystem: whoever can read it has unlocked the SSD already.
+  [[ -e $MNT/.ws-key ]] || install -m 0400 "$KEY" "$MNT/.ws-key" || log "Could not store the keyfile on the SSD"
   # With a new ignore list, "missing here" can mean "was ignored here": delete nothing, then pull.
   [[ ! -e $MNT/.ws-authority || ! -e $LOCAL_DIR/.wsignore && ! -e $MNT/.wsignore ]] ||
     cmp -s "$LOCAL_DIR/.wsignore" "$MNT/.wsignore" || as_owner touch "$STATE/no-delete"
@@ -526,9 +528,30 @@ dock() {
     -v /dev:/dev "${opts[@]}" "$@"
 }
 
+# The SSD mounted by hand, e.g. by a file manager with the recovery passphrase. Its keyfile belongs to root.
+key_from_mount() {
+  local m
+  while IFS= read -r m; do
+    [[ -e $m/.ws-key && -e $m/.ws-authority ]] || continue
+    if ((EUID == 0)); then
+      install -m 0400 "$m/.ws-key" "$KEY"
+    else
+      docker run --rm --network none -v "$m/.ws-key:/k:ro" --entrypoint cat "$IMAGE" /k | install -m 0400 /dev/stdin "$KEY"
+    fi && [[ -s $KEY ]] || { rm -f "$KEY"; continue; }
+    # The daemon cannot open an SSD that is mounted elsewhere.
+    log "Keyfile copied from $m. Unmount the SSD there, then run install again."
+    exit 1
+  done < <(findmnt -ln -t ext4 -o TARGET)
+  return 1
+}
+
 install_daemon() {
   mkdir -p "${KEY%/*}"
-  find_key || die "No keyfile. Run init-ssd, or copy the key of another machine to $KEY."
+  if [[ $BACKEND == docker ]]; then
+    [[ ! -e $UNIT ]] || die "systemd mode is installed here. Run 'sudo $0 uninstall' first."
+    build_image
+  fi
+  find_key || key_from_mount || die "No keyfile. Unlock and mount the SSD with its passphrase and run install again, or copy the key of another machine to $KEY."
   if [[ $BACKEND == systemd ]]; then
     check_tools
     if [[ -e ${OBSOLETE[0]} ]]; then
@@ -538,8 +561,6 @@ install_daemon() {
     fi
     LUKS_UUID=$(find_uuid) || true
   else
-    [[ ! -e $UNIT ]] || die "systemd mode is installed here. Run 'sudo $0 uninstall' first."
-    build_image
     LUKS_UUID=$(dock --rm "$IMAGE" _find-uuid) || true
   fi
   [[ $LUKS_UUID =~ ^[0-9a-fA-F-]{36}$ ]] || die "No attached SSD opens with $KEY. Plug it in and run install again."

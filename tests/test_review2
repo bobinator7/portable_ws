@@ -23,7 +23,19 @@ echo "--- Docker mode with sudo, no workspace folder yet"
 r A 'rm -rf /home/dev/workspace; install -m 400 /root/key /etc/portable-ws.key'; U=dev; inst() { for _ in 1 2 3; do out=$(u A 'sudo RUNTIME_MODE=docker pws install'); [[ $out == *'failed to resolve source'* ]] || break; sleep 20; done; echo "$out" | tail -1; }
 inst; sleep 10; r A 'ls -ld /home/dev/workspace; docker logs --tail 4 portable-ws-dev'
 ok "Docker mode with sudo creates the workspace for the user and fills it" '[[ $(r A "stat -c %U /home/dev/workspace /home/dev/workspace/seed" | xargs) == "dev dev" ]]'
-u A 'sudo RUNTIME_MODE=docker pws uninstall' | tail -1; unset U; ./vm unplug A
+u A 'sudo RUNTIME_MODE=docker pws uninstall' | tail -1; unset U
+echo "--- keyfile taken from the SSD mounted by hand, as a file manager does with the passphrase"
+mnt() { r A "printf pw-recovery | cryptsetup open --key-file - /dev/disk/by-uuid/$UUID man && mkdir -p /media/x && mount /dev/mapper/man /media/x"; }
+umnt() { r A 'umount /media/x; cryptsetup close man'; }
+export U=nosudo; u A 'rm -rf .config/portable-ws'; mnt
+out=$(u A 'pws install'); echo "$out" | tail -1
+ok "without sudo: install copies the key from the mount" '[[ $out == *"Keyfile copied"* && $(r A "cmp /root/key /home/nosudo/.config/portable-ws/portable-ws.key && stat -c %U%a /home/nosudo/.config/portable-ws/portable-ws.key") == nosudo400 ]]'
+umnt; out=$(u A 'pws install'); echo "$out" | tail -1; ok "and installs once it is unmounted" '[[ $out == *Installed* ]]'
+sleep 8; ok "the key stays out of the mirror" '[[ -z $(u A "ls -A workspace | grep ws-key") ]]'; u A 'pws uninstall' >/dev/null
+U=dev; r A 'rm /etc/portable-ws.key'; mnt; out=$(u A 'sudo pws install'); echo "$out" | tail -1
+ok "with sudo: install copies the key from the mount" '[[ $out == *"Keyfile copied"* && $(r A "cmp /root/key /etc/portable-ws.key && stat -c %U%a /etc/portable-ws.key") == root400 ]]'
+umnt; out=$(u A 'sudo pws install'); echo "$out" | tail -1; ok "and installs once it is unmounted" '[[ $out == *Installed* ]]'
+unset U; ./vm unplug A
 echo "--- JMicron bridge unplugged while it is being switched"
 ./vm reset A; deploy A; u A 'mkdir -p workspace; echo jm > workspace/jm'; ./vm put A jm152d /usr/local/bin/jm152d; r A 'chmod 755 /usr/local/bin/jm152d; jm152d up; jm152d plug; sleep 4'
 drv() { r A 'for d in /sys/class/block/sd?; do p=$(readlink -f $d); basename $(readlink -f ${p%/host[0-9]*}/driver); done'; }

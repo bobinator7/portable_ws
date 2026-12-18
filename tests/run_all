@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Every suite in turn on ../portable_ws_v2, about 75 min. Logs: $SIM_DIR/logs. Stops if the disk runs low.
+# Every suite in turn on ../portable_ws, about 75 min. Logs: $SIM_DIR/logs. Stops if the disk runs low.
 cd "$(dirname "$(readlink -f "$0")")"; export SIM_DIR="${SIM_DIR:-$HOME/.cache/portable-ws-sim}"; E=$SIM_DIR/logs; mkdir -p "$E"; rc=0
 for t in review review2 faults extra modes core fast load; do
   ./test_$t > "$E/$t.log" 2>&1 & p=$!
@@ -7,4 +7,4 @@ for t in review review2 faults extra modes core fast load; do
   wait $p || rc=1
   echo "$t: $(tail -1 "$E/$t.log")"; grep '^FAIL' "$E/$t.log"
 done
-sha256sum ../portable_ws_v2; exit $rc
+sha256sum ../portable_ws; exit $rc

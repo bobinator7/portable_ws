@@ -5,7 +5,7 @@
 u A 'mkdir -p workspace/{a/b/c,e/f,old/x/y}; cd workspace; for i in $(seq 20); do echo $i > a/b/c/$i; echo $i > e/f/$i; echo $i > old/x/y/$i; done; printf "# c\nnode_modules/\n*.log\n" > .wsignore'
 init_install A bot; sleep 5
 # what a full comparison would still change on the SSD, right after the fast push (read-only look at the live mapper)
-left() { r A 'M=$(ls /dev/mapper/portable_ws_*); mkdir -p /mnt/l; until mount -o ro,noload $M /mnt/l 2>/dev/null; do sleep 0.2; done; printf "_ws-state\n.ws-authority\nlost+found\n" > /tmp/x; grep -v "^#" /home/dev/workspace/.wsignore >> /tmp/x; rsync -rlptHni --modify-window=-1 --delete --exclude-from=/tmp/x /home/dev/workspace/ /mnt/l/; umount /mnt/l'; }
+left() { r A 'M=$(ls /dev/mapper/portable_ws_*); mkdir -p /mnt/l; until mount -o ro,noload $M /mnt/l 2>/dev/null; do sleep 0.2; done; printf "_ws-state\n.ws-authority\n.ws-key\nlost+found\n" > /tmp/x; grep -v "^#" /home/dev/workspace/.wsignore >> /tmp/x; rsync -rlptHni --modify-window=-1 --delete --exclude-from=/tmp/x /home/dev/workspace/ /mnt/l/; umount /mnt/l'; }
 try() { local n=$1; shift; u A "cd workspace; $*"; sleep 2.2; local d; d=$(left); ok "fast push: $n" "[[ -z '$d' ]]"; [[ -z $d ]] || echo "$d"; sleep 9; }
 try "edit" 'echo new > a/b/c/1'
 try "create and delete" 'echo n > a/b/c/n; rm e/f/3'

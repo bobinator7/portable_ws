@@ -2,7 +2,7 @@
 export SIM_DIR="${SIM_DIR:-$HOME/.cache/portable-ws-sim}"
 if [[ $0 == *test_* ]]; then exec 9>"$SIM_DIR/suite.lock"; flock -n 9 || { echo "another suite is running" >&2; exit 1; }; fi # they share the guests
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
-V2=${V2:-../portable_ws_v2}; PASSN=0; FAILN=0; UUID=
+V2=${V2:-../portable_ws}; PASSN=0; FAILN=0; UUID=
 r() { local h=$1; shift; AS=root ./vm sh "$h" "$*" 2>&1; }          # as root
 u() { local h=$1; shift; AS=${U:-dev} ./vm sh "$h" "$*" 2>&1; }      # as the workspace user
 ok() { # ok NAME CONDITION-COMMAND...: evaluates on the test host
