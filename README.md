@@ -7,7 +7,7 @@ An encrypted USB SSD holds the authoritative copy of your workspace folder. Ever
 - **You work on the mirror**, on the internal disk. Programs never open files on the SSD, so a pulled cable crashes nothing.
 - **The SSD is mounted only while a copy runs**: mount, `rsync`, flush, unmount. In between it is unmounted, so unplugging loses nothing that was copied. A copy cut off by an unplug leaves the previous version of each file, never half a file.
 - **On plug-in the program pushes or pulls.** ext4 records the SSD's last read-write mount time. If it matches the time this machine saved at its own last mount, no other machine wrote since: the mirror is pushed to the SSD. Otherwise the SSD is pulled into the mirror.
-- **A pull keeps your offline edits.** Local files it replaces or deletes are moved to `~/.workspace.conflict/`, with `OFFLINE_EDITS.txt` listing what you changed here since the last sync. The buffer holds one pull; the next conflict replaces it.
+- **A pull keeps your offline edits.** Local files it replaces or deletes are moved to `~/.workspace.conflict/`, with `OFFLINE_EDITS.txt` listing what you changed here since the last sync. See [Restore an offline edit](#restore-an-offline-edit).
 - **While connected**, file events push changes within seconds; a scan every minute catches anything events missed.
 - **Encryption**: LUKS2. A random key file, the same on every machine, unlocks it automatically; a recovery passphrase, set at `init-ssd`, unlocks it if every key file is lost.
 
@@ -57,6 +57,16 @@ Without a file manager, mount it by hand in step 1 and unmount it in step 3:
 | `logs` | follows the log |
 | `uninstall` | removes the service or container. Workspace, key and settings stay |
 | `cleanup [--purge-workspace \| --keep-workspace]` | also removes key and settings; asks about the workspace, and keeps it if it has Unconfirmed changes |
+
+## Restore an offline edit
+
+Your replaced files are in `~/.workspace.conflict/<time of the pull>/`, complete and in the same folders as in the workspace. With the SSD attached:
+
+    cd ~/.workspace.conflict/<time>
+    diff -u ~/workspace/<file> <file>      # - the SSD's version, + yours
+    cp -a --parents <file> ~/workspace/    # yours replaces the SSD's
+
+Restore only files listed in `OFFLINE_EDITS.txt`; the others may be outdated. The next conflict replaces the buffer.
 
 ## Settings
 
