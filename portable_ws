@@ -472,6 +472,9 @@ check_tools() {
 init_ssd() {
   local ans
   [[ -b ${1-} ]] || die "Usage: init-ssd /dev/sdX (see lsblk)"
+  # Switching the USB driver would cut off a mounted filesystem. portable_ws_init is left over from a killed init-ssd.
+  ! lsblk -nro NAME,TYPE,MOUNTPOINT "$1" | grep -v '^portable_ws_init ' | grep -E ' crypt( |$)| /|\[SWAP\]' >/dev/null ||
+    die "$1 is in use. Eject it ('$0 eject', or in the file manager) and run init-ssd again."
   lsblk -o NAME,SIZE,TRAN,MODEL,FSTYPE,LABEL,MOUNTPOINT "$1"
   read -r -p "ERASE everything on $1? [y/N] " ans
   [[ $ans == y ]] || die "Nothing changed."
@@ -485,15 +488,28 @@ init_ssd() {
 }
 
 format_ssd() {
-  ! force_bot "$1" || die "The USB bridge was switched to a safer driver. Check the name with lsblk and run init-ssd again."
+  local dev=$1 intf size i
+  intf=$(usb_interface "$1")
+  size=$(lsblk -bdno SIZE "$1")
+  if force_bot "$1"; then
+    # Same USB interface and size: the same disk, possibly under a new name. A real bridge took 23 s to return.
+    for ((i = 0; i < 60; i++)); do
+      dev=$(find "$intf"/host*/target*/*/block -mindepth 1 -maxdepth 1 -printf '/dev/%f\n' -quit 2>/dev/null) || true
+      [[ ! -b $dev || $(lsblk -bdno SIZE "$dev" 2>/dev/null) != "$size" ]] || break
+      dev=''
+      sleep 1
+    done
+    [[ -n $dev ]] || die "The USB bridge was switched to a safer driver, and its disk did not come back. Check lsblk and run init-ssd again."
+    log "Continuing with $dev"
+  fi
   MAP=portable_ws_init MNT=$RUN/init
   trap 'close_ssd || true' EXIT
   close_ssd
   # A random keyfile needs no slow key derivation.
-  cryptsetup luksFormat -q --type luks2 --key-slot 1 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "$1" "$KEY"
+  cryptsetup luksFormat -q --type luks2 --key-slot 1 --pbkdf pbkdf2 --pbkdf-force-iterations 1000 "$dev" "$KEY"
   log "Choose a recovery passphrase. It opens the SSD if the keyfile is lost."
-  cryptsetup luksAddKey --key-file "$KEY" "$1"
-  open_ssd "$1"
+  cryptsetup luksAddKey --key-file "$KEY" "$dev"
+  open_ssd "$dev"
   mkfs.ext4 -q -L portable_ws -m 0 "/dev/mapper/$MAP"
   make_mirror
   log "Copying $LOCAL_DIR to the SSD"

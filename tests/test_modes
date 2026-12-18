@@ -75,7 +75,6 @@ echo "--- JMicron bridge (152d:0583) that starts on uas"
 drv() { r A 'for d in /sys/class/block/sd?; do p=$(readlink -f $d); basename $(readlink -f ${p%/host[0-9]*}/driver); done'; }
 ok "bridge starts on uas" '[[ $(drv) == uas ]]'
 deploy A; u A 'mkdir -p workspace; echo jm > workspace/jm.txt'
-printf 'y\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' 2>&1 | tail -3; sleep 3
 printf 'y\npw-recovery\npw-recovery\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' 2>&1 | tail -3; u A 'sudo pws install'; sleep 8
 r A 'jm152d unplug; sleep 3; jm152d plug'; sleep 14; synced A
 ok "replugged bridge is switched to usb-storage by the daemon" '[[ $(drv) == usb-storage ]]'

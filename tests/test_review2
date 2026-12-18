@@ -2,6 +2,7 @@
 # Regression tests for the second and third review.
 . "$(dirname "$(readlink -f "$0")")/lib.sh"
 ./vm reset A; ./vm disk ssd 1G; deploy A; u A 'mkdir -p workspace; echo s > workspace/seed'; init_install A bot; sleep 6; synced A
+out=$(printf 'y\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' 2>&1); ok "init-ssd refuses a disk in use" '[[ $out == *"in use"* ]]'
 echo "--- old user config on a systemd machine"
 u A 'mkdir -p .config/portable-ws; printf "LUKS_UUID=\"\"\nLOCAL_DIR=\"/home/dev/workspace\"\n" > .config/portable-ws/config.env'
 out=$(u A 'pws status'); echo "$out" | head -3; ok "status without sudo shows the SSD" '[[ $out == *"$UUID"* ]]'
@@ -39,7 +40,8 @@ unset U; ./vm unplug A
 echo "--- JMicron bridge unplugged while it is being switched"
 ./vm reset A; deploy A; u A 'mkdir -p workspace; echo jm > workspace/jm'; ./vm put A jm152d /usr/local/bin/jm152d; r A 'chmod 755 /usr/local/bin/jm152d; jm152d up; jm152d plug; sleep 4'
 drv() { r A 'for d in /sys/class/block/sd?; do p=$(readlink -f $d); basename $(readlink -f ${p%/host[0-9]*}/driver); done'; }
-printf 'y\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' >/dev/null 2>&1; sleep 3; printf 'y\npw-recovery\npw-recovery\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' 2>&1 | tail -1; u A 'sudo pws install' | tail -1; sleep 8
+out=$(printf 'y\npw-recovery\npw-recovery\n' | AS=dev ./vm sh A 'sudo pws init-ssd /dev/sda' 2>&1); echo "$out" | tail -3
+ok "init-ssd follows the disk to the safer driver in one run" '[[ $out == *"Continuing with"* && $out == *"SSD ready"* ]]'; u A 'sudo pws install' | tail -1; sleep 8
 r A 'jm152d unplug; sleep 3; n=$(journalctl -u portable-ws | grep -c Switching); jm152d plug; for i in $(seq 100); do [ $(journalctl -u portable-ws | grep -c Switching) -gt $n ] && break; sleep 0.1; done; sleep 0.8; jm152d unplug; sleep 5; jm152d plug'; sleep 14; logs A | tail -8
 ok "the next plug-in still gets the stable driver" '[[ $(drv) == usb-storage ]]'
 summary
